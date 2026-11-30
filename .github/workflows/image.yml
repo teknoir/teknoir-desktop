@@ -39,8 +39,8 @@ jobs:
       target: council
       platforms: linux/amd64
       build-args: |
-        TNCTL_REF=30e75feeeccfc0e2222e73ffb301d2adefd8fc56
-        TNCTL_VERSION=0.3.0
+        TNCTL_REF=ce8a0710dd9a1eee03700813aa946be3ecc27d7b
+        TNCTL_VERSION=0.3.1
       visibility: public
       runs-on: ubuntu-latest
       timeout-minutes: 90
