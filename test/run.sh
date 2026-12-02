@@ -5886,7 +5886,7 @@ if settings.get("apiKey") != "{file:/run/teknoirbot/key}":
     problems.append("apiKey is %r" % (settings.get("apiKey"),))
 # The proxy labels each request's AUDIT line with the turn the Coder runs for.
 # OpenCode reads headers from settings.headers; options.headers is ignored.
-if settings.get("headers") != {"x-teknoir-turn": "{env:TEKNOIRBOT_TURN}"}:
+if settings.get("headers") != {"x-teknoir-turn": "{env:TEKNOIRBOT_TURN}", "x-teknoir-role": "{env:TEKNOIRBOT_MEMBER}"}:
     problems.append("headers are %r" % (settings.get("headers"),))
 # With project configs off, a work directory's .agents/skills is not read: the
 # kit's skills are named here.
