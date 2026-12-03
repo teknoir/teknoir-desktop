@@ -11,7 +11,7 @@
   "plugins": [],
   "skills": {
     "paths": [
-      "/etc/teknoirbot/kit/skills"
+      "/etc/teknoirbot/kit-read/skills"
     ]
   },
   "permissions": [
