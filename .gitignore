@@ -6,7 +6,8 @@
 .DS_Store
 
 # Local build and test output
-/build/
+/build/*
+!/build/ansible-requirements.txt
 /dist/
 *.log
 test/tmp/

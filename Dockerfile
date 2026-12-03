@@ -397,24 +397,62 @@ RUN echo "${OPENCODE_SHA256}  /tmp/opencode.tgz" | sha256sum -c - \
     fi \
  && rm -rf /tmp/oc-home
 
-# The Teknoir kit: the skills, from tnctl's embedded copy, into the managed
-# directory the container user cannot write. OpenCode finds them through the
-# config's skills.paths (/etc/teknoirbot/kit/skills), not through a work
-# directory's .agents/skills, which the Coder turns off. `--check` fails the
-# build if what was installed does not match what tnctl carries. Both name
-# OpenCode, the only agent in this image, so the kit holds only the skills
-# (no guard hook).
+# Ansible, for `tnctl ansible` and `ansible-playbook`: a bot that acts as its
+# creator runs playbooks against the creator's devices from here (the commands
+# go over ssh, with openssh-client above). ansible-core only, no collections
+# and no ncat/nmap. It lives in a venv of its own, so it does not touch the
+# Debian python3 the skills use; the packages come from build/ansible-
+# requirements.txt, pinned by version and sha256 (--require-hashes), and pip
+# resolves nothing (--no-deps). Nothing writes under /opt/ansible at run time:
+# the work volume carries ANSIBLE_HOME, and the root filesystem can stay
+# read-only. The last RUN of the stage checks the version that is installed.
+ARG ANSIBLE_CORE_VERSION=2.18.20
+
+COPY build/ansible-requirements.txt /tmp/ansible-requirements.txt
+
+RUN python3 -m venv /opt/ansible \
+ && /opt/ansible/bin/pip install --no-cache-dir --disable-pip-version-check \
+      --require-hashes --no-deps -r /tmp/ansible-requirements.txt \
+ && for t in ansible ansible-playbook ansible-inventory ansible-config ansible-galaxy; do \
+      ln -s "/opt/ansible/bin/$t" "/usr/local/bin/$t"; \
+    done \
+ && rm -f /tmp/ansible-requirements.txt
+
+# The Teknoir kit: the skills, from tnctl's embedded copy, into managed
+# directories the container user cannot write. `--check` fails the build if
+# what was installed does not match what tnctl carries. Both name OpenCode, the
+# only agent in this image, so each kit holds only the skills (no guard hook).
+# A guide has blocks for different readers (`<!-- for: ... -->`), and the kit
+# is installed in two forms:
+#
+# - /etc/teknoirbot/kit is raw, every audience block in it. The council daemon
+#   (`tnctl council serve`) renders the guides itself, for the level of the
+#   person it is talking to in that turn, so it needs all the blocks.
+# - /etc/teknoirbot/kit-<variant> is rendered for one level of the bot's
+#   rights: none, read, creator, creator-device. The Coder (OpenCode) reads
+#   the skills from disk and cannot render, so each of its levels has a kit
+#   with only what that level may know. The daemon chooses the level with
+#   OPENCODE_CONFIG=/etc/teknoirbot/opencode-<variant>.json, whose
+#   skills.paths names the matching kit; opencode.json, the fallback, names
+#   kit-read.
 #
 # A throwaway HOME keeps the build from writing /root/.tnctl.yaml into the
 # image: a first tnctl run creates its default configuration file.
-RUN HOME=/tmp/kit-home tnctl agent install --agent opencode --managed /etc/teknoirbot/kit \
- && HOME=/tmp/kit-home tnctl agent list --agent opencode --managed /etc/teknoirbot/kit --check \
+RUN HOME=/tmp/kit-home tnctl agent install --agent opencode --managed /etc/teknoirbot/kit --audience raw \
+ && HOME=/tmp/kit-home tnctl agent list --agent opencode --managed /etc/teknoirbot/kit --audience raw --check \
  && test -d /etc/teknoirbot/kit/skills \
+ && for v in none read creator creator-device; do \
+      HOME=/tmp/kit-home tnctl agent install --agent opencode --managed "/etc/teknoirbot/kit-$v" --audience "bot-$v" \
+      && HOME=/tmp/kit-home tnctl agent list --agent opencode --managed "/etc/teknoirbot/kit-$v" --audience "bot-$v" --check \
+      && test -d "/etc/teknoirbot/kit-$v/skills" \
+      || exit 1; \
+    done \
  && rm -rf /tmp/kit-home
 
-# The council's own files: OpenCode's configuration. Root-owned, so uid 1000
-# can neither change the provider it points at nor the permissions; 0644, so
-# every process in the container can read it. /etc/teknoirbot/xdg is OpenCode's
+# The council's own files: OpenCode's configuration, one file per level of the
+# bot's rights, identical except for skills.paths. Root-owned, so uid 1000 can
+# neither change the provider it points at nor the permissions; 0644, so every
+# process in the container can read them. /etc/teknoirbot/xdg is OpenCode's
 # config home: it must hold an opencode/ directory, and OpenCode writes nothing
 # else there, so an empty root-owned one leaves uid 1000 no global config to
 # plant either.
@@ -423,7 +461,28 @@ COPY rootfs-council/ /
 RUN install -d -o root -g root -m 0755 /etc/teknoirbot/xdg/opencode \
  && chown -R root:root /etc/teknoirbot \
  && chmod -R go-w /etc/teknoirbot \
- && chmod 0644 /etc/teknoirbot/opencode.json
+ && chmod 0644 /etc/teknoirbot/opencode.json \
+      /etc/teknoirbot/opencode-none.json \
+      /etc/teknoirbot/opencode-read.json \
+      /etc/teknoirbot/opencode-creator.json \
+      /etc/teknoirbot/opencode-creator-device.json
+
+# Smoke checks, so a broken tool or kit fails the build, not the first task.
+# Ansible runs with a throwaway ANSIBLE_HOME. The rendered kits carry no
+# audience tags, the raw one does.
+# hadolint ignore=DL3001
+RUN got="$(ANSIBLE_HOME=/tmp/ansible-smoke ANSIBLE_LOCAL_TEMP=/tmp/ansible-smoke/tmp ansible --version 2>&1)" \
+ && first="$(printf '%s\n' "$got" | sed -n 1p)" \
+ && if [ "$first" != "ansible [core ${ANSIBLE_CORE_VERSION}]" ]; then \
+      echo "ansible: printed '$first', want 'ansible [core ${ANSIBLE_CORE_VERSION}]'" >&2; \
+      exit 1; \
+    fi \
+ && ANSIBLE_HOME=/tmp/ansible-smoke ANSIBLE_LOCAL_TEMP=/tmp/ansible-smoke/tmp ansible-playbook --version >/dev/null \
+ && rm -rf /tmp/ansible-smoke \
+ && ssh -V \
+ && test -f /etc/teknoirbot/kit-creator-device/skills/teknoir-platform/SKILL.md \
+ && ! grep -rq '<!-- for:' /etc/teknoirbot/kit-*/skills \
+ && grep -rq '<!-- for:' /etc/teknoirbot/kit/skills
 
 # OpenCode reads this one file, not whatever a work directory might carry
 # (project configs are off), and its config home is the read-only one above;
@@ -437,6 +496,13 @@ ENV OPENCODE_CONFIG=/etc/teknoirbot/opencode.json \
     XDG_STATE_HOME=/work/home/.local/state \
     XDG_CACHE_HOME=/work/home/.cache \
     XDG_CONFIG_HOME=/etc/teknoirbot/xdg
+
+# Ansible's state goes to the work volume (ANSIBLE_HOME) and to /tmp, never to
+# /opt/ansible. Host keys are checked, and no .retry files are left behind.
+ENV ANSIBLE_HOME=/work/home/.ansible \
+    ANSIBLE_LOCAL_TEMP=/tmp/.ansible-local \
+    ANSIBLE_HOST_KEY_CHECKING=True \
+    ANSIBLE_RETRY_FILES_ENABLED=False
 
 WORKDIR /work
 

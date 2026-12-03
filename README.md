@@ -632,18 +632,42 @@ version). `tnctl` is built from the `teknoir/cli` commit `TNCTL_REF`, with
 Go 1.27.4. The Debian packages (`tini`, `git`, `curl`, `jq`, `ripgrep`,
 `ca-certificates`, `python3`, `python3-venv`, `python3-pip`,
 `python3-paho-mqtt`, `mosquitto-clients`, `openssh-client`, `less`, `procps`)
-are not pinned.
+are not pinned; the Python packages of Ansible are (below).
 
 - **OpenCode's configuration** is `/etc/teknoirbot/opencode.json`, root-owned
   and mode 0644, so the container user can read it but not change the provider
   it points at or the permissions: the provider is the platform's model proxy
   (`{env:TEKNOIRBOT_API}/model/v1`, the key read from
   `{file:/run/teknoirbot/key}`), sharing and updates are off, and the model's
-  effort variants are `low`, `medium` and `high`.
-- **The kit** is `/etc/teknoirbot/kit`, root-owned: `tnctl agent install
-  --agent opencode --managed` puts the Teknoir skills there, and the Coder
-  links each work directory's `.agents/skills` to
-  `/etc/teknoirbot/kit/skills`.
+  effort variants are `low`, `medium` and `high`. There is one more file per
+  level of the bot's rights, `opencode-none.json`, `-read.json`, `-creator.json`
+  and `-creator-device.json`, identical except for `skills.paths` (the kit of
+  that level, below). The daemon picks one with
+  `OPENCODE_CONFIG=/etc/teknoirbot/opencode-<level>.json`; `opencode.json`
+  itself, the fallback when a level's file is missing, names the `read` kit, the
+  safest level that still has guides.
+- **The kit** is installed in two forms, all root-owned, with `tnctl agent
+  install --agent opencode --managed DIR --audience A`, and each checked with
+  `tnctl agent list ... --check`. `/etc/teknoirbot/kit` is **raw**
+  (`--audience raw`), every audience block still in the guides: the council
+  daemon renders the guides itself for the person it talks to in that turn, so
+  it needs them all. The Coder reads the skills from disk and cannot render, so
+  it gets one kit already rendered per level, `/etc/teknoirbot/kit-none`,
+  `kit-read`, `kit-creator` and `kit-creator-device` (audiences `bot-none`,
+  `bot-read`, `bot-creator`, `bot-creator-device`), and each level's config
+  names its own. The build checks that the rendered kits hold no `<!-- for:`
+  audience tag and the raw one does.
+- **Ansible** (`ansible-core` 2.18.20) is in the venv `/opt/ansible`, installed
+  from `build/ansible-requirements.txt` with `--require-hashes --no-deps`, so
+  every package is pinned by sha256 and pip resolves nothing; `ansible`,
+  `ansible-playbook`, `ansible-inventory`, `ansible-config` and
+  `ansible-galaxy` are linked into `/usr/local/bin`. It is there for a bot that
+  acts as its creator: `tnctl ansible` and `ansible-playbook` run against the
+  creator's devices over ssh (`openssh-client`; `tnctl exec` and `logs` use the
+  same ssh). Ansible's state goes to the work volume (`ANSIBLE_HOME=
+  /work/home/.ansible`) and `/tmp`, never under `/opt/ansible`, and host keys
+  are checked. To bump it, regenerate the requirements file (the recipe is at
+  its top) and `ANSIBLE_CORE_VERSION` in the Dockerfile.
 - **The entrypoint** is `/usr/bin/tini -- tnctl council serve --work-dir
   /work`, as uid/gid 1000 with `HOME` and the XDG directories under `/work`
   (`/work/home`), the volume the pod mounts.

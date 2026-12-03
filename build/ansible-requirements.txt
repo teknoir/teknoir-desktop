@@ -1,0 +1,35 @@
+# ansible-core and every dependency it needs, pinned by hash, for the council
+# image's /opt/ansible venv. The Dockerfile installs it with
+#
+#   pip install --require-hashes --no-deps -r /tmp/ansible-requirements.txt
+#
+# so pip resolves nothing and accepts only these files. Each hash is the
+# sha256 of the linux x86_64 wheel for Python 3.13 (the Debian trixie python3)
+# that was downloaded with
+#
+#   pip download --only-binary=:all: --python-version 3.13 --implementation cp \
+#       --platform manylinux2014_x86_64 --platform manylinux_2_17_x86_64 \
+#       --platform manylinux_2_28_x86_64 --platform manylinux_2_34_x86_64 \
+#       "ansible-core>=2.18,<2.19"
+#
+# and hashed with `pip hash`. To bump a version, repeat that into a scratch
+# directory (not /tmp: it is RAM), replace the lines below, and change
+# ANSIBLE_CORE_VERSION in the Dockerfile to the new ansible-core version.
+ansible-core==2.18.20 \
+    --hash=sha256:24a5cf92012407d968dc26c4294393c697be224b6aae87fa1d5be1db478205f8
+cffi==2.1.1 \
+    --hash=sha256:a931079504ecc49efed7744c476a5c343a92fabf66dec2db95edb1b2fdc770e2
+cryptography==51.0.0 \
+    --hash=sha256:d377381691102a232e35e8f9a2e43db430e059c62a4b39c747826e630ad694c4
+jinja2==3.1.6 \
+    --hash=sha256:85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67
+markupsafe==3.0.4 \
+    --hash=sha256:434139499bb20b502ed3baa1f169e618f924a97e7a777fea1a49446d80106cf6
+packaging==26.4 \
+    --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+pycparser==3.12 \
+    --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
+pyyaml==6.0.4 \
+    --hash=sha256:50588147ab2c6a59b5f990a4905db80899a6c2bd197e046a6201f1e67587e794
+resolvelib==1.0.1 \
+    --hash=sha256:d2da45d1a8dfee81bdd591647783e340ef3bcb104b54c383f70d422ef5cc7dbf

@@ -2465,6 +2465,9 @@ if data.get("path") != "websockify":
   want_lns=$'ln -s /run/desktop/notice.json /opt/novnc/teknoir-notice.json\nln -s /usr/bin/Xtigervnc /usr/local/bin/Xvnc'
   # ... and the council stage's, the versioned OpenCode's /usr/local/bin entry.
   want_lns+=$'\nln -s /opt/opencode/${OPENCODE_VERSION}/opencode /usr/local/bin/opencode'
+  # ... and the ansible commands, linked from the venv in a loop (the loop's
+  # own semicolon stays on the line).
+  want_lns+=$'\nln -s "/opt/ansible/bin/$t" "/usr/local/bin/$t";'
   if [ "$lns" != "$want_lns" ]; then
     problems+="the Dockerfile's ln commands are not exactly the notice and Xvnc links: '$(printf '%s' "$lns" | tr '\n' ';')'; "
   fi
@@ -5691,7 +5694,7 @@ test_council_no_claude() {
   done
   while IFS= read -r f; do
     grep -qiF claude "$f" || continue
-    if [ "$f" != "$COUNCIL_CONFIG" ]; then
+    if [ "$f" != "$COUNCIL_CONFIG" ] && [[ "$f" != rootfs-council/etc/teknoirbot/opencode-*.json ]]; then
       bad+="$f; "
     elif grep -oiE 'claude[a-z0-9.-]*' "$f" | grep -qvxE 'claude-(sonnet|haiku)-5-5'; then
       bad+="$f outside the model ids; "
@@ -5890,7 +5893,7 @@ if settings.get("headers") != {"x-teknoir-turn": "{env:TEKNOIRBOT_TURN}", "x-tek
     problems.append("headers are %r" % (settings.get("headers"),))
 # With project configs off, a work directory's .agents/skills is not read: the
 # kit's skills are named here.
-if cfg.get("skills") != {"paths": ["/etc/teknoirbot/kit/skills"]}:
+if cfg.get("skills") != {"paths": ["/etc/teknoirbot/kit-read/skills"]}:
     problems.append("skills is %r" % (cfg.get("skills"),))
 if problems:
     sys.exit("; ".join(problems))
@@ -5999,10 +6002,10 @@ PY
 test_council_dockerfile_managed() {
   local problems="" stage
   stage="$(council_stage)"
-  grep -qF 'tnctl agent install --agent opencode --managed /etc/teknoirbot/kit' <<<"$stage" ||
-    problems+="the kit is not installed with --agent opencode --managed /etc/teknoirbot/kit; "
-  grep -qF 'tnctl agent list --agent opencode --managed /etc/teknoirbot/kit --check' <<<"$stage" ||
-    problems+="the kit is not checked with --check; "
+  grep -qF 'tnctl agent install --agent opencode --managed /etc/teknoirbot/kit --audience raw' <<<"$stage" ||
+    problems+="the raw kit is not installed with --managed /etc/teknoirbot/kit --audience raw; "
+  grep -qF 'tnctl agent list --agent opencode --managed /etc/teknoirbot/kit --audience raw --check' <<<"$stage" ||
+    problems+="the raw kit is not checked with --audience raw --check; "
   grep -qF 'COPY rootfs-council/ /' <<<"$stage" ||
     problems+="rootfs-council is not copied into the image; "
   grep -qF 'chown -R root:root /etc/teknoirbot' <<<"$stage" ||
@@ -6011,12 +6014,121 @@ test_council_dockerfile_managed() {
     problems+="/etc/teknoirbot is group-writable; "
   grep -qF 'chmod 0644 /etc/teknoirbot/opencode.json' <<<"$stage" ||
     problems+="opencode.json is not 0644; "
+  for v in none read creator creator-device; do
+    grep -qF "/etc/teknoirbot/opencode-$v.json" <<<"$stage" ||
+      problems+="opencode-$v.json is not in the 0644 chmod; "
+  done
   grep -qF 'install -d -o root -g root -m 0755 /etc/teknoirbot/xdg/opencode' <<<"$stage" ||
     problems+="the read-only config home /etc/teknoirbot/xdg/opencode is not made root-owned; "
   if [ -z "$problems" ]; then
     pass council-dockerfile-managed
   else
     fail council-dockerfile-managed "$problems"
+  fi
+}
+
+# The kit in two forms: raw for the daemon, which renders it per reader, and one
+# rendered kit per level for the Coder, each installed and checked with its
+# audience; and each level's OpenCode config names its own kit.
+test_council_kit_variants() {
+  local problems="" stage v
+  stage="$(council_stage)"
+  grep -qF 'for v in none read creator creator-device; do' <<<"$stage" ||
+    problems+="the per-level kits are not installed in a loop over none read creator creator-device; "
+  # shellcheck disable=SC2016 # $v is the Dockerfile's loop variable
+  grep -qF 'tnctl agent install --agent opencode --managed "/etc/teknoirbot/kit-$v" --audience "bot-$v"' <<<"$stage" ||
+    problems+="a level's kit is not installed with --audience bot-<level>; "
+  # shellcheck disable=SC2016 # $v is the Dockerfile's loop variable
+  grep -qF 'tnctl agent list --agent opencode --managed "/etc/teknoirbot/kit-$v" --audience "bot-$v" --check' <<<"$stage" ||
+    problems+="a level's kit is not checked with --audience bot-<level> --check; "
+  for v in none read creator creator-device; do
+    [ -f "rootfs-council/etc/teknoirbot/opencode-$v.json" ] ||
+      problems+="opencode-$v.json is missing; "
+  done
+  if ! python3 -I - rootfs-council/etc/teknoirbot >"$TMP/council-kit-variants.out" 2>&1 <<'PY'
+import copy
+import json
+import sys
+
+d = sys.argv[1]
+with open(d + "/opencode.json", encoding="utf-8") as fh:
+    base = json.load(fh)
+problems = []
+if base["skills"] != {"paths": ["/etc/teknoirbot/kit-read/skills"]}:
+    problems.append("the fallback opencode.json skills is %r, not kit-read" % (base["skills"],))
+for v in ("none", "read", "creator", "creator-device"):
+    with open("%s/opencode-%s.json" % (d, v), encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    want = {"paths": ["/etc/teknoirbot/kit-%s/skills" % v]}
+    if cfg.get("skills") != want:
+        problems.append("opencode-%s.json skills is %r, want %r" % (v, cfg.get("skills"), want))
+    a, b = copy.deepcopy(cfg), copy.deepcopy(base)
+    a.pop("skills", None)
+    b.pop("skills", None)
+    if a != b:
+        problems.append("opencode-%s.json differs from opencode.json outside skills.paths" % v)
+if problems:
+    sys.exit("; ".join(problems))
+PY
+  then
+    problems+="$(tr '\n' '|' <"$TMP/council-kit-variants.out")"
+  fi
+  if [ -z "$problems" ]; then
+    pass council-kit-variants
+  else
+    fail council-kit-variants "$problems"
+  fi
+}
+
+# Ansible: ansible-core in a venv of its own, from a hashed requirements file
+# with no dependency resolution, its commands linked into /usr/local/bin and
+# its state directed to the work volume.
+test_council_ansible() {
+  local problems="" stage req t line
+  stage="$(council_stage)"
+  req="build/ansible-requirements.txt"
+  grep -qF 'python3 -m venv /opt/ansible' <<<"$stage" ||
+    problems+="there is no /opt/ansible venv; "
+  grep -qF -- '--require-hashes --no-deps -r /tmp/ansible-requirements.txt' <<<"$stage" ||
+    problems+="pip does not install with --require-hashes --no-deps -r /tmp/ansible-requirements.txt; "
+  for t in ansible ansible-playbook ansible-inventory ansible-config ansible-galaxy; do
+    grep -qE "(^|[[:space:]])${t}([[:space:];]|$)" <<<"$(grep -F 'for t in ansible' <<<"$stage")" ||
+      problems+="$t is not linked into /usr/local/bin; "
+  done
+  # shellcheck disable=SC2016 # $t is the Dockerfile's loop variable
+  grep -qF 'ln -s "/opt/ansible/bin/$t" "/usr/local/bin/$t"' <<<"$stage" ||
+    problems+="the links do not point into /opt/ansible/bin; "
+  grep -qF 'ANSIBLE_HOME=/work/home/.ansible' <<<"$stage" &&
+    grep -qF 'ANSIBLE_LOCAL_TEMP=/tmp/.ansible-local' <<<"$stage" &&
+    grep -qF 'ANSIBLE_HOST_KEY_CHECKING=True' <<<"$stage" &&
+    grep -qF 'ANSIBLE_RETRY_FILES_ENABLED=False' <<<"$stage" ||
+    problems+="the ANSIBLE_* environment is not set; "
+  if grep -qE '(^|[^[:alnum:]_-])(ncat|nmap)([^[:alnum:]_-]|$)' <<<"$(grep -vE '^[[:space:]]*#' <<<"$stage")"; then
+    problems+="ncat or nmap is installed; "
+  fi
+  if [ ! -f "$req" ]; then
+    problems+="$req is missing; "
+  else
+    grep -qE '^ansible-core==2\.18\.[0-9]+' "$req" ||
+      problems+="$req does not pin ansible-core 2.18.x; "
+    # Every requirement carries a hash, and only ==pins.
+    while IFS= read -r line; do
+      [[ "$line" == *'=='* ]] || {
+        problems+="'$line' is not a == pin; "
+        continue
+      }
+    done < <(grep -E '^[A-Za-z]' "$req")
+    [ "$(grep -cE '^[A-Za-z]' "$req")" = "$(grep -c -- '--hash=sha256:[0-9a-f]\{64\}' "$req")" ] ||
+      problems+="not every requirement has exactly one sha256 hash; "
+    if [ "$(grep -oE '^ansible-core==[0-9.]+' "$req" | cut -d= -f3)" != \
+      "$(grep -oE '^ARG ANSIBLE_CORE_VERSION=[0-9.]+' <<<"$stage" | cut -d= -f2)" ]; then
+      problems+="ANSIBLE_CORE_VERSION differs from the requirements file; "
+    fi
+  fi
+  if [ -z "$problems" ]; then
+    pass council-ansible
+  else
+    fail council-ansible "$problems"
   fi
 }
 
@@ -6205,6 +6317,8 @@ test_council_config_provider
 test_council_config_permissions
 test_council_config_mcp
 test_council_dockerfile_managed
+test_council_kit_variants
+test_council_ansible
 test_council_dockerfile_layers
 test_council_dockerfile_from_args
 test_council_makefile
