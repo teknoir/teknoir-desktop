@@ -3348,10 +3348,15 @@ test_browser_wrapper() {
   out="$(env -i PATH="$TEST_PATH" HOME="$home" DESKTOP_DRY_RUN=1 \
     DESKTOP_BROWSER_URL=about:blank bash "$BROWSER" -- https://teknoir.github.io/docs 2>&1)"
   rc=$?
-  if [ "$rc" = 0 ] && [[ "$out" == *" https://teknoir.github.io/docs" ]]; then
+  local out_upper rc_upper
+  out_upper="$(env -i PATH="$TEST_PATH" HOME="$home" DESKTOP_DRY_RUN=1 \
+    DESKTOP_BROWSER_URL=about:blank bash "$BROWSER" -- HTTPS://teknoir.github.io/docs 2>&1)"
+  rc_upper=$?
+  if [ "$rc" = 0 ] && [[ "$out" == *" https://teknoir.github.io/docs" ]] &&
+    [ "$rc_upper" = 0 ] && [[ "$out_upper" == *" HTTPS://teknoir.github.io/docs" ]]; then
     pass browser-wrapper-url-arg
   else
-    fail browser-wrapper-url-arg "exit $rc, output '$out'"
+    fail browser-wrapper-url-arg "lower rc=$rc '$out'; upper rc=$rc_upper '$out_upper'"
   fi
 
   # Menu launch (`desktop-browser --` with no URL) still opens the default URL.
@@ -3364,7 +3369,7 @@ test_browser_wrapper() {
     fail browser-wrapper-menu-dashdash "exit $rc, output '$out'"
   fi
 
-  # Non-http(s) URLs, unknown flags and extra URLs are refused with exit 64.
+  # Non-http(s) URLs, unknown flags, post-separator flags and extra URLs are refused with exit 64.
   local bad_rc=0 bad_ok=1
   for bad_case in "file:///etc/passwd" "javascript:alert(1)" "--bogus"; do
     out="$(env -i PATH="$TEST_PATH" HOME="$home" DESKTOP_DRY_RUN=1 \
@@ -3376,6 +3381,15 @@ test_browser_wrapper() {
       break
     fi
   done
+  if [ "$bad_ok" = 1 ]; then
+    out="$(env -i PATH="$TEST_PATH" HOME="$home" DESKTOP_DRY_RUN=1 \
+      bash "$BROWSER" -- --autostart 2>&1)"
+    bad_rc=$?
+    if [ "$bad_rc" != 64 ]; then
+      bad_ok=0
+      fail browser-wrapper-bad-arg "-- --autostart: exit $bad_rc, output '$out'"
+    fi
+  fi
   if [ "$bad_ok" = 1 ]; then
     out="$(env -i PATH="$TEST_PATH" HOME="$home" DESKTOP_DRY_RUN=1 \
       bash "$BROWSER" https://a.example https://b.example 2>&1)"
@@ -3711,8 +3725,15 @@ test_desktop_entries() {
   local helpers_rc="rootfs/etc/xdg/xfce4/helpers.rc"
   local helper="rootfs/usr/share/xfce4/helpers/teknoir-browser.desktop"
   local mimeapps="rootfs/etc/xdg/mimeapps.list"
-  grep -q '^WebBrowser=teknoir-browser$' "$helpers_rc" 2>/dev/null ||
-    problems+="$helpers_rc does not set WebBrowser=teknoir-browser; "
+  if [ -e "$helpers_rc" ]; then
+    problems+="$helpers_rc must not overwrite Debian's xfce4-helpers file (patch WebBrowser in Dockerfile instead); "
+  fi
+  grep -qF "sed -i 's|^WebBrowser=.*|WebBrowser=teknoir-browser|' /etc/xdg/xfce4/helpers.rc" Dockerfile ||
+    problems+="Dockerfile does not patch WebBrowser in /etc/xdg/xfce4/helpers.rc; "
+  grep -qF "grep -q '^TerminalEmulator=' /etc/xdg/xfce4/helpers.rc" Dockerfile ||
+    problems+="Dockerfile does not guard TerminalEmulator in /etc/xdg/xfce4/helpers.rc; "
+  grep -qF "grep -q '^FileManager=' /etc/xdg/xfce4/helpers.rc" Dockerfile ||
+    problems+="Dockerfile does not guard FileManager in /etc/xdg/xfce4/helpers.rc; "
   grep -q '^Type=X-XFCE-Helper$' "$helper" 2>/dev/null ||
     problems+="$helper lacks Type=X-XFCE-Helper; "
   grep -q '^X-XFCE-Category=WebBrowser$' "$helper" 2>/dev/null ||

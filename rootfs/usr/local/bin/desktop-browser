@@ -44,7 +44,7 @@ for arg in "$@"; do
     "")
       continue
       ;;
-    http://* | https://*)
+    [Hh][Tt][Tt][Pp]://* | [Hh][Tt][Tt][Pp][Ss]://*)
       if [ -n "$URL_ARG" ]; then
         die "too many URL arguments"
       fi

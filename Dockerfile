@@ -242,6 +242,10 @@ RUN chmod 0755 /usr/local/bin/desktop-* \
  && grep -qF 'noVNC_status_warn' /opt/novnc/app/ui.js \
  && grep -qF -- '--novnc-blue' /opt/novnc/app/styles/constants.css \
  && grep -qF 'classList.add("noVNC_connected")' /opt/novnc/app/ui.js \
+ && sed -i 's|^WebBrowser=.*|WebBrowser=teknoir-browser|' /etc/xdg/xfce4/helpers.rc \
+ && grep -q '^WebBrowser=teknoir-browser$' /etc/xdg/xfce4/helpers.rc \
+ && grep -q '^TerminalEmulator=' /etc/xdg/xfce4/helpers.rc \
+ && grep -q '^FileManager=' /etc/xdg/xfce4/helpers.rc \
  && groupadd -g 1000 desktop \
  && useradd -u 1000 -g 1000 -d /home/desktop -m -s /bin/bash desktop \
  && install -d -o 1000 -g 1000 -m 0750 /run/desktop \
