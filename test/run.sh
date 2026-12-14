@@ -6627,10 +6627,27 @@ SH
   [ "$(cat "$home/.bashrc")" = "# custom bashrc" ] ||
     problems+="clobbered existing ~/.bashrc; "
 
-  # Also verify HOME=/work/home resets to /home/desktop in shared mode.
+  # Also verify HOME=/work/home resets to /home/desktop, migrated 0700 /work
+  # gains 2770 + group access on chat-*/.coder (skipping symlinks), and
+  # write_agent_status_idle preserves paused=true when privacy marker exists.
+  local mwork="$work/migrated-work"
+  mkdir -p "$mwork/chat-12345678/inbox" "$mwork/chat-12345678/outbox" "$mwork/.coder/opencode"
+  printf 'thr_1\n' >"$mwork/chat-12345678/.thread"
+  printf 'hi\n' >"$mwork/chat-12345678/outbox/report.txt"
+  chmod 0700 "$mwork" "$mwork/chat-12345678" "$mwork/chat-12345678/inbox" "$mwork/chat-12345678/outbox" "$mwork/.coder" "$mwork/.coder/opencode"
+  chmod 0600 "$mwork/chat-12345678/.thread" "$mwork/chat-12345678/outbox/report.txt"
+  # Symlink outside mwork must never have its target chmodded.
+  local outside="$work/outside-secret"
+  printf 'secret\n' >"$outside"
+  chmod 0600 "$outside"
+  ln -s "$outside" "$mwork/chat-12345678/outbox/escape"
+  : >"$run/privacy"
+
   cat >"$stub/dbus-launch" <<SH
 #!/bin/sh
 printf '%s\n' "\$HOME" >"$work/reset.home"
+# Let the stub desk agent crash once and the supervisor reset agent2.json to idle.
+/bin/sleep 0.15
 exit 0
 SH
   chmod 0755 "$stub/dbus-launch"
@@ -6641,6 +6658,8 @@ SH
     DESKTOP_XAUTH_FILE="$run/Xauthority2" \
     DESKTOP_NOTICE_FILE="$run/notice2.json" \
     DESKTOP_AGENT_FILE="$run/agent2.json" \
+    DESKTOP_PRIVACY_FILE="$run/privacy" \
+    DESKTOP_WORK_DIR="$mwork" \
     DESKTOP_DESK_SOCKET="$run/desk2.sock" \
     DESKTOP_DESK_AGENT=1 \
     bash "$ENTRYPOINT" >"$work/out2" 2>"$work/err2"
@@ -6648,6 +6667,18 @@ SH
   [ "$rc" = 0 ] || problems+="home-reset exit $rc, want 0; "
   [ "$(cat "$work/reset.home" 2>/dev/null)" = "/home/desktop" ] ||
     problems+="HOME=/work/home became '$(cat "$work/reset.home" 2>/dev/null)', want /home/desktop; "
+  [ "$(stat -c %a "$mwork" 2>/dev/null)" = 2770 ] ||
+    problems+="migrated /work mode $(stat -c %a "$mwork" 2>/dev/null), want 2770; "
+  [ "$(stat -c %a "$mwork/chat-12345678" 2>/dev/null)" = 2770 ] ||
+    problems+="migrated chat dir mode $(stat -c %a "$mwork/chat-12345678" 2>/dev/null), want 2770; "
+  [ "$(stat -c %a "$mwork/chat-12345678/.thread" 2>/dev/null)" = 660 ] ||
+    problems+="migrated .thread mode $(stat -c %a "$mwork/chat-12345678/.thread" 2>/dev/null), want 660; "
+  [ "$(stat -c %a "$mwork/.coder/opencode" 2>/dev/null)" = 2770 ] ||
+    problems+="migrated .coder/opencode mode $(stat -c %a "$mwork/.coder/opencode" 2>/dev/null), want 2770; "
+  [ "$(stat -c %a "$outside" 2>/dev/null)" = 600 ] ||
+    problems+="symlink target outside /work had mode changed to $(stat -c %a "$outside" 2>/dev/null); "
+  [ "$(cat "$run/agent2.json" 2>/dev/null)" = '{"acting":false,"label":"","paused":true}' ] ||
+    problems+="agent2.json with privacy marker was '$(cat "$run/agent2.json" 2>/dev/null)', want paused:true; "
 
   if [ -z "$problems" ]; then
     pass desk-agent-runtime
