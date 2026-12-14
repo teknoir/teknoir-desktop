@@ -1,55 +1,71 @@
 /*
- * The shared-desktop notice (README "Notice banner").
+ * The shared-desktop notice and live agent status banner (README "Notice banner").
  *
  * desktop-entrypoint writes /run/desktop/notice.json and the image symlinks it
  * to teknoir-notice.json next to this file, so the page fetches it from the
- * same origin. A TeknoirBot's desktop is shared with its whole teamspace, and
- * the banner is where the people who open it are told not to sign in to
- * personal accounts there.
+ * same origin. In shared-desktop mode the desk agent also writes
+ * /run/desktop/agent.json, symlinked to teknoir-agent.json, so the page can
+ * show when TeknoirBot is acting on the desktop or when privacy pause is on.
  *
  * It is a plain deferred script: no top-level await, no document.write and no
  * globals (everything lives in this IIFE), so noVNC's own start-up is never
- * delayed or blocked, and the VNC canvas keeps keyboard focus. The text is set
- * with textContent, so markup in the notice is shown literally. Anything odd
- * about the file (missing, an error, not JSON, no text) means no banner and
- * nothing logged by this script (the browser itself still reports a 404 in
- * host mode).
+ * delayed or blocked, and the VNC canvas keeps keyboard focus. Text is set
+ * with textContent, so markup is shown literally. Anything odd about either
+ * file (missing, an error, not JSON, no text) means no banner and nothing
+ * logged by this script.
  */
 (function () {
   "use strict";
 
   var SOURCE = "teknoir-notice.json";
+  var AGENT_SOURCE = "teknoir-agent.json";
   var ID = "teknoir_notice";
+  var AGENT_ID = "teknoir_agent_status";
+  var BAR_HEIGHT = 24;
+  var AGENT_POLL_MS = 2000;
+
+  var room = null;
+  var noticeBar = null;
+  var agentBar = null;
+  var agentLabel = null;
+
+  function updateLayout() {
+    var hasNotice = !!(noticeBar && noticeBar.parentNode);
+    var hasAgent = !!(agentBar && agentBar.parentNode);
+    var offset = (hasNotice ? BAR_HEIGHT : 0) + (hasAgent ? BAR_HEIGHT : 0);
+
+    if (hasNotice) {
+      noticeBar.style.top = "0";
+    }
+    if (hasAgent) {
+      agentBar.style.top = (hasNotice ? BAR_HEIGHT : 0) + "px";
+    }
+
+    if (offset === 0) {
+      if (room && room.parentNode) {
+        room.parentNode.removeChild(room);
+      }
+      room = null;
+      return;
+    }
+
+    if (!room) {
+      room = document.createElement("style");
+      document.head.appendChild(room);
+    }
+    room.textContent =
+      "#noVNC_container{position:relative;top:" +
+      offset +
+      "px;height:calc(100% - " +
+      offset +
+      "px)}" +
+      "#noVNC_status{top:" +
+      offset +
+      "px}" +
+      ".noVNC_center:not(.noVNC_connect_layer){z-index:1}";
+  }
 
   function build(text) {
-    // The banner is fixed, so the page has to make room for it: noVNC's
-    // container is moved down and shortened by the banner's height (its
-    // ResizeObserver then asks the remote desktop for a smaller size), and
-    // noVNC's own status line, also fixed at the top, moves down with it.
-    // Otherwise the banner covers the top of the remote screen (the XFCE
-    // panel) and noVNC's status text.
-    //
-    // A positioned #noVNC_container comes later in the DOM than noVNC's
-    // .noVNC_center layers (the connect dialog and the credentials and
-    // verify-server layers), which are position:fixed with z-index auto, so
-    // it would paint over them and a notice plus autoconnect=0 shows black
-    // where the dialog is. z-index 1 lifts the connect dialog back above it:
-    // elementFromPoint at its centre is then the connect button again, not
-    // the container. #noVNC_fallback_error keeps its own z-index 1000,
-    // because its id selector outranks the class.
-    //
-    // The :not() is what keeps the credential and verify-server dialogs
-    // visible: base.css gives their shared .noVNC_connect_layer class z-index
-    // 60, and a plain .noVNC_center rule here would tie with it, come later
-    // and win, dropping both under the connecting scrim (#noVNC_transition,
-    // 50) - a login prompt the user cannot see or reach.
-    var room = document.createElement("style");
-    room.textContent =
-      "#noVNC_container{position:relative;top:24px;height:calc(100% - 24px)}" +
-      "#noVNC_status{top:24px}" +
-      ".noVNC_center:not(.noVNC_connect_layer){z-index:1}";
-    document.head.appendChild(room);
-
     var bar = document.createElement("div");
     bar.id = ID;
     bar.setAttribute("role", "status");
@@ -57,20 +73,7 @@
     // z-index 99: above noVNC's canvas, control bar (10), transition screen
     // (50) and the connect dialog - which the room rule lifts to 1, above the
     // moved container - but below its status line (#noVNC_status, 100) and
-    // fatal-error box (#noVNC_fallback_error, 1000), so "Disconnected" and
-    // "Failed to connect to server" stay readable (noVNC 1.7.0
-    // app/styles/base.css). The credential and verify-server layers keep
-    // their own 60: they are dialogs the user has to answer, not chrome, and
-    // nothing here may move them.
-    //
-    // The theme (README "Theme") paints it like nextgen's toast warn: a surface
-    // fill with the text colour, and the warn colour only as a status edge, a
-    // 3px bar down the left side plus a hairline along the bottom. Edges are
-    // box-shadows, not borders, so the 24px height stays exact (box-sizing is
-    // border-box, but a border would still have to be subtracted somewhere).
-    // A solid amber bar would shout every time the desktop is opened; nextgen
-    // keeps colour for status, and a warning shown forever on every page
-    // stops being read. Text on #141414 is 16.31:1.
+    // fatal-error box (#noVNC_fallback_error, 1000). Text on #141414 is 16.31:1.
     bar.style.cssText =
       "position:fixed;top:0;left:0;right:0;z-index:99;" +
       "box-sizing:border-box;display:flex;align-items:center;" +
@@ -89,20 +92,8 @@
     var close = document.createElement("button");
     close.type = "button";
     close.setAttribute("aria-label", "Hide notice");
-    // Not in the tab order, and never focused by this script: the mousedown
-    // handlers below stop a click from moving keyboard focus off the VNC
-    // canvas.
     close.setAttribute("tabindex", "-1");
-    // The escape, not the literal character: vnc.html declares no charset and
-    // websockify sends none, so Chrome decodes this classic script as
-    // windows-1252, where a raw UTF-8 byte would be mojibake.
     close.textContent = "\u00d7";
-    // noVNC's input.css styles every <button> (min-width:8em, bold, a 6px
-    // radius), which would make this a 128px-wide target that also takes
-    // that width from the notice text: reset those, 24x24 like the bar. The
-    // x is text-2 (#C7C5BF), one step below the notice's text: it is a
-    // secondary action, not part of the message, and still 10.67:1 on the
-    // bar's #141414.
     close.style.cssText =
       "flex:0 0 auto;min-width:0;width:24px;height:24px;margin:0 0 0 0.6em;" +
       "padding:0;border:0;border-radius:0;" +
@@ -112,13 +103,9 @@
       if (bar.parentNode) {
         bar.parentNode.removeChild(bar);
       }
-      if (room.parentNode) {
-        room.parentNode.removeChild(room);
-      }
+      noticeBar = null;
+      updateLayout();
     });
-    // A press anywhere on the bar (the x included) must not move keyboard
-    // focus: noVNC reads keys only on its canvas. The click still fires, so
-    // the close button still hides the banner.
     bar.addEventListener("mousedown", function (event) {
       event.preventDefault();
     });
@@ -130,8 +117,52 @@
     return bar;
   }
 
-  // Set once a banner has been shown in this page load, closed or not: no
-  // further fetches after that.
+  function setAgentBanner(text, edgeColor) {
+    if (!text) {
+      if (agentBar && agentBar.parentNode) {
+        agentBar.parentNode.removeChild(agentBar);
+      }
+      agentBar = null;
+      agentLabel = null;
+      updateLayout();
+      return;
+    }
+    if (!document.body) {
+      return;
+    }
+    if (!agentBar) {
+      agentBar = document.createElement("div");
+      agentBar.id = AGENT_ID;
+      agentBar.setAttribute("role", "status");
+      agentBar.style.cssText =
+        "position:fixed;top:0;left:0;right:0;z-index:99;" +
+        "box-sizing:border-box;display:flex;align-items:center;" +
+        "height:24px;padding:0 12px;background:#141414;color:#F2F1EE;" +
+        "box-shadow:inset 3px 0 0 " +
+        edgeColor +
+        ",inset 0 -1px 0 #2A2A2A;" +
+        "font-family:'Hanken Grotesk',system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;" +
+        "font-size:13px;line-height:24px;text-align:left;cursor:default";
+      agentLabel = document.createElement("span");
+      agentLabel.id = AGENT_ID + "_text";
+      agentLabel.style.cssText =
+        "flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+      agentBar.appendChild(agentLabel);
+      agentBar.addEventListener("mousedown", function (event) {
+        event.preventDefault();
+      });
+      document.body.insertBefore(agentBar, document.body.firstChild);
+    } else {
+      agentBar.style.boxShadow =
+        "inset 3px 0 0 " + edgeColor + ",inset 0 -1px 0 #2A2A2A";
+    }
+    agentBar.title = text;
+    agentLabel.textContent = text;
+    updateLayout();
+  }
+
+  // Set once a notice banner has been shown in this page load, closed or not:
+  // no further notice fetches after that.
   var shown = false;
 
   function show(data) {
@@ -143,16 +174,12 @@
       return;
     }
     shown = true;
-    // Insert inside an animation frame. noVNC 1.7.0 (core/rfb.js
-    // _handleResize) answers a ResizeObserver callback by queueing a frame
-    // callback that records the screen's live size as the size it expects. A
-    // banner inserted after that callback was queued but before it ran is
-    // recorded as expected, the 24 px change is then ignored, and the remote
-    // desktop keeps its old height with its bottom cut off (seen on a
-    // reconnect). Frame callbacks run in the order they were queued, so
-    // noVNC's runs first and sees the page without the banner.
+    // Insert inside an animation frame so noVNC's ResizeObserver callback runs
+    // first and sees the height delta cleanly.
     var insert = function () {
-      document.body.insertBefore(build(text), document.body.firstChild);
+      noticeBar = build(text);
+      document.body.insertBefore(noticeBar, document.body.firstChild);
+      updateLayout();
     };
     if (typeof requestAnimationFrame === "function") {
       requestAnimationFrame(insert);
@@ -169,7 +196,7 @@
     try {
       request = fetch(SOURCE, { cache: "no-store", credentials: "same-origin" });
     } catch (e) {
-      return; // No fetch in this browser: same as an empty notice.
+      return;
     }
     request
       .then(function (response) {
@@ -180,30 +207,118 @@
       })
       .then(show)
       .catch(function () {
-        // No notice is not an error: the desktop works as if this file were
-        // not here.
+        // No notice is not an error.
       });
+  }
+
+  var agentTimer = null;
+  var agentUnavailable = false;
+  var agentInFlight = false;
+
+  function stopAgentPoll() {
+    if (agentTimer !== null && typeof clearInterval === "function") {
+      clearInterval(agentTimer);
+    }
+    agentTimer = null;
+  }
+
+  function applyAgentStatus(data) {
+    if (!data || typeof data !== "object") {
+      setAgentBanner("", "#3B61BF");
+      return;
+    }
+    if (data.paused === true) {
+      setAgentBanner(
+        "Privacy pause is on \u2014 TeknoirBot cannot see or use this desktop.",
+        "#F5B02E"
+      );
+      return;
+    }
+    if (data.acting === true) {
+      var detail = typeof data.label === "string" ? data.label.trim() : "";
+      var msg = detail
+        ? "TeknoirBot is using this desktop (" +
+          detail +
+          "): move the mouse to take over"
+        : "TeknoirBot is using this desktop: move the mouse to take over";
+      setAgentBanner(msg, "#3B61BF");
+      return;
+    }
+    setAgentBanner("", "#3B61BF");
+  }
+
+  function pollAgent() {
+    if (agentUnavailable || agentInFlight) {
+      return;
+    }
+    var request;
+    try {
+      agentInFlight = true;
+      request = fetch(AGENT_SOURCE, {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+    } catch (e) {
+      agentInFlight = false;
+      return;
+    }
+    request
+      .then(function (response) {
+        if (!response) {
+          return null;
+        }
+        if (response.status === 404) {
+          agentUnavailable = true;
+          stopAgentPoll();
+          setAgentBanner("", "#3B61BF");
+          return null;
+        }
+        if (!response.ok) {
+          return null;
+        }
+        return response.json();
+      })
+      .then(function (data) {
+        if (data !== null) {
+          applyAgentStatus(data);
+        }
+      })
+      .catch(function () {
+        // Ignore transient poll errors while connected.
+      })
+      .then(function () {
+        agentInFlight = false;
+      });
+  }
+
+  function startAgentPoll() {
+    if (agentUnavailable || typeof setInterval !== "function") {
+      return;
+    }
+    if (agentTimer !== null) {
+      return;
+    }
+    pollAgent();
+    agentTimer = setInterval(pollAgent, AGENT_POLL_MS);
   }
 
   load();
 
-  // The page can come from the browser cache when the desktop is opened again
-  // while it is down (the server sends no Cache-Control; a reload revalidates),
-  // and once it is back noVNC connects without a page load (its own reconnect,
-  // or the Connect button). So a failed first fetch (a 502/503 from the
-  // gateway, a 404 while the service is not published) is tried again each
-  // time noVNC connects, until a banner has been shown. noVNC 1.7.0 marks a
-  // connection with the class noVNC_connected on <html> (app/ui.js
-  // updateVisualState; the Dockerfile checks it is still there). No timer:
-  // nothing runs while the desktop is down, and a desktop without a notice
-  // costs one fetch per connect.
   var root = document.documentElement;
   if (root && root.classList && typeof MutationObserver === "function") {
     var connected = root.classList.contains("noVNC_connected");
+    if (connected) {
+      startAgentPoll();
+    }
     new MutationObserver(function () {
       var now = root.classList.contains("noVNC_connected");
       if (now && !connected) {
         load();
+        agentUnavailable = false;
+        startAgentPoll();
+      } else if (!now && connected) {
+        stopAgentPoll();
+        setAgentBanner("", "#3B61BF");
       }
       connected = now;
     }).observe(root, { attributes: true, attributeFilter: ["class"] });

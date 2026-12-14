@@ -1,0 +1,3 @@
+ENV: DESKTOP_DRY_RUN=1 DESKTOP_DESK_AGENT=yes
+EXIT: 64
+STDERR: desktop-entrypoint: invalid DESKTOP_DESK_AGENT 'yes' (0|1)

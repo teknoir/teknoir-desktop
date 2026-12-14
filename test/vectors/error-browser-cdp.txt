@@ -1,0 +1,3 @@
+ENV: DESKTOP_DRY_RUN=1 DESKTOP_BROWSER_CDP=yes
+EXIT: 64
+STDERR: desktop-entrypoint: invalid DESKTOP_BROWSER_CDP 'yes' (0|1)

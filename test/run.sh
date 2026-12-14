@@ -117,7 +117,7 @@ test_shellcheck() {
   # The same set the brief's command names, globs included: host/ also holds a
   # systemd unit, which carries a "shellcheck disable=all" comment of its own.
   local scripts=() f
-  for f in rootfs/usr/local/bin/* host/* test/*.sh; do
+  for f in rootfs/usr/local/bin/* rootfs-council/usr/local/bin/* rootfs-council/etc/profile.d/*.sh host/* test/*.sh; do
     [ -f "$f" ] && scripts+=("$f")
   done
 
@@ -2454,6 +2454,8 @@ if data.get("path") != "websockify":
   grep -qF "$want" Dockerfile || problems+="Dockerfile does not '$want'; "
   want='ln -s /run/desktop/notice.json /opt/novnc/teknoir-notice.json'
   grep -qF "$want" Dockerfile || problems+="Dockerfile does not '$want'; "
+  want='ln -s /run/desktop/agent.json /opt/novnc/teknoir-agent.json'
+  grep -qF "$want" Dockerfile || problems+="Dockerfile does not '$want'; "
   # Every ln in the Dockerfile, exactly: any other link (a /run/desktop
   # directory link however spelled, /run, a relative target, other flags)
   # fails here and has to be reviewed. COPY rootfs/ / keeps symlinks, so
@@ -2462,7 +2464,7 @@ if data.get("path") != "websockify":
   lns="$(grep -vE '^[[:space:]]*#' Dockerfile \
     | grep -E '(^|[[:space:];&|(/])ln([[:space:]]|$)' \
     | sed -E 's/^[[:space:]]*(&&[[:space:]]*)?//; s/[[:space:]]*\\$//')"
-  want_lns=$'ln -s /run/desktop/notice.json /opt/novnc/teknoir-notice.json\nln -s /usr/bin/Xtigervnc /usr/local/bin/Xvnc'
+  want_lns=$'ln -s /run/desktop/notice.json /opt/novnc/teknoir-notice.json\nln -s /run/desktop/agent.json /opt/novnc/teknoir-agent.json\nln -s /usr/bin/Xtigervnc /usr/local/bin/Xvnc'
   # ... and the council stage's, the versioned OpenCode's /usr/local/bin entry.
   want_lns+=$'\nln -s /opt/opencode/${OPENCODE_VERSION}/opencode /usr/local/bin/opencode'
   # ... and the ansible commands, linked from the venv in a loop (the loop's
@@ -5370,6 +5372,87 @@ const json = (value) => () => Promise.resolve(value);
     }
   }
 
+  // Live shared-desktop status (teknoir-agent.json): polls only while
+  // connected, stacks cleanly beneath the static notice, shows acting and
+  // privacy-pause banners with textContent only, clears on idle/disconnect,
+  // and stops polling on 404 (host mode / plain desktop).
+  {
+    const doc = makeDocument();
+    const classes = new Set();
+    doc.documentElement = { classList: { contains: (c) => classes.has(c) } };
+    let observer = null;
+    class FakeObserver {
+      constructor(fn) { this.fn = fn; observer = this; }
+      observe() {}
+    }
+    const timers = new Map();
+    let nextTimer = 1;
+    let agentResponse = { ok: true, status: 200, json: json({ acting: true, label: "clicking button", paused: false }) };
+    let agentFetches = 0;
+    const context = vm.createContext({
+      document: doc,
+      fetch: (url) => {
+        if (url === "teknoir-notice.json") {
+          return Promise.resolve({ ok: true, status: 200, json: json({ text: "Shared desktop notice" }) });
+        }
+        if (url === "teknoir-agent.json") {
+          agentFetches += 1;
+          return Promise.resolve(agentResponse);
+        }
+        throw new Error("unexpected fetch " + url);
+      },
+      console: {},
+      MutationObserver: FakeObserver,
+      requestAnimationFrame: (fn) => { fn(); return 0; },
+      setInterval: (fn) => { const id = nextTimer++; timers.set(id, fn); return id; },
+      clearInterval: (id) => { timers.delete(id); },
+    });
+    vm.runInContext(code, context, { timeout: 2000 });
+    await tick();
+    assert(agentFetches === 0, "polled teknoir-agent.json before connect");
+    assert(doc.getElementById("teknoir_notice"), "static notice missing");
+
+    classes.add("noVNC_connected");
+    observer.fn([]);
+    await tick();
+    assert(agentFetches === 1, "expected 1 agent fetch on connect, got " + agentFetches);
+    const agentBar = doc.getElementById("teknoir_agent_status");
+    assert(agentBar, "agent acting banner missing");
+    assert(doc.getElementById("teknoir_agent_status_text").textContent.includes("clicking button"),
+      "acting banner missing label");
+    assert(agentBar.style.top === "24px", "agent banner did not stack below notice: " + agentBar.style.top);
+    assert(doc.head.children[0].textContent.includes("top:48px;height:calc(100% - 48px)"),
+      "room style did not reserve 48px for both banners: " + doc.head.children[0].textContent);
+
+    // Closing the static notice slides the agent banner to top:0 and 24px room.
+    doc.created.find((el) => el.tagName === "BUTTON").click();
+    assert(agentBar.style.top === "0px", "agent banner did not move to top 0px: " + agentBar.style.top);
+    assert(doc.head.children[0].textContent.includes("top:24px;height:calc(100% - 24px)"),
+      "room style did not shrink back to 24px");
+
+    // Privacy pause updates the banner text.
+    agentResponse = { ok: true, status: 200, json: json({ acting: false, label: "", paused: true }) };
+    for (const fn of timers.values()) fn();
+    await tick();
+    assert(doc.getElementById("teknoir_agent_status_text").textContent.includes("Privacy pause"),
+      "privacy pause text missing");
+
+    // Idle hides the banner and removes the room style.
+    agentResponse = { ok: true, status: 200, json: json({ acting: false, label: "", paused: false }) };
+    for (const fn of timers.values()) fn();
+    await tick();
+    assert(!doc.getElementById("teknoir_agent_status"), "agent banner stayed visible when idle");
+    assert(doc.head.children.length === 0, "room style stayed when both banners hidden");
+
+    // A 404 stops polling permanently until reconnect.
+    agentResponse = { ok: false, status: 404, json: json({}) };
+    for (const fn of timers.values()) fn();
+    await tick();
+    assert(timers.size === 0, "404 did not stop agent polling");
+    assert(doc.htmlWrites.length === 0, "agent banner wrote HTML");
+    assert(doc.focused.length === 0, "agent banner moved focus");
+  }
+
   assert(failures.length === 0, failures.join("; "));
   console.log("ok");
 })().catch((err) => {
@@ -5717,10 +5800,9 @@ test_council_no_rootfs_agent() {
 }
 
 test_council_stage() {
-  # shellcheck disable=SC2016 # ${DEBIAN_IMAGE} is the Dockerfile's, not ours
-  local problems="" want='FROM ${DEBIAN_IMAGE} AS council' last
-  # The slim Debian base, named exactly: a FROM desktop AS council would fail
-  # this line, and so would any other parent.
+  local problems="" want='FROM desktop AS council' last
+  # Shared-desktop mode pulls one image for both containers: council builds on
+  # top of the desktop stage.
   grep -qxF "$want" Dockerfile ||
     problems+="the council stage is not '$want'; "
   if grep -qE '^FROM .* AS agent$' Dockerfile; then
@@ -5824,7 +5906,8 @@ test_council_packages() {
   local problems="" stage p
   stage="$(council_stage)"
   for p in tini git curl jq ripgrep ca-certificates python3 python3-venv \
-    python3-pip python3-paho-mqtt mosquitto-clients openssh-client less procps; do
+    python3-pip python3-paho-mqtt mosquitto-clients openssh-client less procps \
+    wmctrl xclip x11-utils file xz-utils bzip2 unzip patch; do
     grep -qE "^[[:space:]]+${p}[[:space:]]+\\\\$" <<<"$stage" || problems+="$p is not installed; "
   done
   grep -qF -- 'apt-get install -y --no-install-recommends' <<<"$stage" ||
@@ -6017,6 +6100,8 @@ test_council_dockerfile_managed() {
   for v in none read creator creator-device; do
     grep -qF "/etc/teknoirbot/opencode-$v.json" <<<"$stage" ||
       problems+="opencode-$v.json is not in the 0644 chmod; "
+    grep -qF "/etc/teknoirbot/opencode-$v-shared.json" <<<"$stage" ||
+      problems+="opencode-$v-shared.json is not in the 0644 chmod; "
   done
   grep -qF 'install -d -o root -g root -m 0755 /etc/teknoirbot/xdg/opencode' <<<"$stage" ||
     problems+="the read-only config home /etc/teknoirbot/xdg/opencode is not made root-owned; "
@@ -6264,6 +6349,86 @@ test_council_makefile() {
   fi
 }
 
+# Shared-desktop artifacts in the council stage: relay-backed OpenCode configs,
+# unified PATH profile, in-cluster kubeconfig, Homebrew bootstrap, Chromium
+# RestoreOnStartup policy, login-shell terminal patch, and uid 1001 user.
+test_council_shared_desktop() {
+  local problems="" stage v
+  stage="$(council_stage)"
+
+  for v in none read creator creator-device; do
+    [ -f "rootfs-council/etc/teknoirbot/opencode-$v-shared.json" ] ||
+      problems+="opencode-$v-shared.json is missing; "
+  done
+  if ! python3 -I - rootfs-council/etc/teknoirbot >"$TMP/council-shared.out" 2>&1 <<'PY'
+import copy, json, sys
+d = sys.argv[1]
+problems = []
+for v in ("none", "read", "creator", "creator-device"):
+    with open(f"{d}/opencode-{v}.json", encoding="utf-8") as fh:
+        base = json.load(fh)
+    with open(f"{d}/opencode-{v}-shared.json", encoding="utf-8") as fh:
+        shared = json.load(fh)
+    settings = shared["providers"]["teknoir"]["settings"]
+    if settings.get("baseURL") != "{env:TEKNOIRBOT_RELAY}/v1/model/v1":
+        problems.append(f"opencode-{v}-shared.json baseURL is {settings.get('baseURL')!r}")
+    if settings.get("apiKey") != "{env:TEKNOIRBOT_TASK_TOKEN}":
+        problems.append(f"opencode-{v}-shared.json apiKey is {settings.get('apiKey')!r}")
+    a, b = copy.deepcopy(shared), copy.deepcopy(base)
+    a["providers"]["teknoir"]["settings"].pop("baseURL", None)
+    a["providers"]["teknoir"]["settings"].pop("apiKey", None)
+    b["providers"]["teknoir"]["settings"].pop("baseURL", None)
+    b["providers"]["teknoir"]["settings"].pop("apiKey", None)
+    if a != b:
+        problems.append(f"opencode-{v}-shared.json differs from opencode-{v}.json outside baseURL/apiKey")
+if problems:
+    sys.exit("; ".join(problems))
+PY
+  then
+    problems+="$(tr '\n' '|' <"$TMP/council-shared.out"); "
+  fi
+
+  if ! python3 -I -c '
+import json, sys
+with open("rootfs-council/etc/chromium/policies/managed/teknoir-shared.json", encoding="utf-8") as fh:
+    data = json.load(fh)
+if data != {"RestoreOnStartup": 1}:
+    sys.exit("unexpected shared chromium policy: %r" % (data,))
+' >"$TMP/shared-policy.out" 2>&1; then
+    problems+="$(tr '\n' '|' <"$TMP/shared-policy.out"); "
+  fi
+
+  [ -f rootfs-council/etc/profile.d/teknoir.sh ] || problems+="etc/profile.d/teknoir.sh missing; "
+  [ -f rootfs-council/etc/teknoir/kubeconfig ] || problems+="etc/teknoir/kubeconfig missing; "
+  [ -x rootfs-council/usr/local/bin/teknoir-brew-setup ] || problems+="teknoir-brew-setup missing or not executable; "
+  grep -qF 'tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token' rootfs-council/etc/teknoir/kubeconfig ||
+    problems+="kubeconfig missing projected SA tokenFile; "
+  grep -qF 'namespace: apps' rootfs-council/etc/teknoir/kubeconfig ||
+    problems+="kubeconfig missing default namespace apps; "
+  grep -qF 'useradd -u 1001 -g 1000' <<<"$stage" ||
+    problems+="council stage missing uid 1001 user; "
+  grep -qF '/home/linuxbrew' <<<"$stage" ||
+    problems+="council stage missing /home/linuxbrew directory; "
+  grep -qF 'command-login-shell' <<<"$stage" ||
+    problems+="council stage missing command-login-shell terminal patch; "
+
+  # Verify profile.d script prepends the expected directories cleanly.
+  local got_path
+  # shellcheck disable=SC2016 # $PATH expands inside the child sh after sourcing teknoir.sh
+  got_path="$(env -i HOME=/home/desktop PATH=/usr/local/bin:/usr/bin:/bin \
+    sh -c '. rootfs-council/etc/profile.d/teknoir.sh && printf "%s" "$PATH"')"
+  case "$got_path" in
+    /home/desktop/.local/bin:/home/desktop/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/home/desktop/.cargo/bin:/home/desktop/go/bin:/home/desktop/.npm-global/bin:/usr/local/bin:/usr/bin:/bin) ;;
+    *) problems+="profile.d PATH is '$got_path'; " ;;
+  esac
+
+  if [ -z "$problems" ]; then
+    pass council-shared-desktop
+  else
+    fail council-shared-desktop "$problems"
+  fi
+}
+
 # --- run --------------------------------------------------------------------
 
 test_shellcheck
@@ -6322,6 +6487,7 @@ test_council_ansible
 test_council_dockerfile_layers
 test_council_dockerfile_from_args
 test_council_makefile
+test_council_shared_desktop
 
 printf '\n%d passed, %d failed, %d skipped\n' "$passed" "$failed" "$skipped"
 if [ "$failed" -ne 0 ]; then

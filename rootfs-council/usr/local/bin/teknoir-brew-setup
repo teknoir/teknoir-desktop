@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+#
+# Bootstrap Homebrew on Linux into /home/linuxbrew/.linuxbrew without root.
+# /home/linuxbrew is a persistent subPath of the desktop-home PVC owned by
+# uid 1000, so installed bottles survive pod restarts and are visible to both
+# the person's terminals and TeknoirBot.
+set -euo pipefail
+
+BREW_ROOT="${TEKNOIR_BREW_ROOT:-/home/linuxbrew}"
+PREFIX="${BREW_ROOT}/.linuxbrew"
+
+if [ -x "${PREFIX}/bin/brew" ]; then
+  printf 'teknoir-brew-setup: Homebrew is already installed at %s\n' "$PREFIX"
+  exit 0
+fi
+
+if [ ! -d "$BREW_ROOT" ] || [ ! -w "$BREW_ROOT" ]; then
+  printf 'teknoir-brew-setup: %s is not a writable directory\n' "$BREW_ROOT" >&2
+  exit 1
+fi
+
+printf 'teknoir-brew-setup: installing Homebrew into %s...\n' "$PREFIX"
+mkdir -p \
+  "${PREFIX}/Homebrew" \
+  "${PREFIX}/bin" \
+  "${PREFIX}/etc" \
+  "${PREFIX}/include" \
+  "${PREFIX}/lib" \
+  "${PREFIX}/opt" \
+  "${PREFIX}/sbin" \
+  "${PREFIX}/share" \
+  "${PREFIX}/var/homebrew/linked" \
+  "${PREFIX}/Cellar" \
+  "${PREFIX}/Caskroom"
+
+if [ ! -d "${PREFIX}/Homebrew/.git" ]; then
+  git clone --depth=1 https://github.com/Homebrew/brew "${PREFIX}/Homebrew"
+fi
+
+ln -sf ../Homebrew/bin/brew "${PREFIX}/bin/brew"
+export PATH="${PREFIX}/bin:${PREFIX}/sbin:${PATH}"
+export HOMEBREW_NO_ANALYTICS=1
+brew update --force --quiet
+
+printf 'teknoir-brew-setup: ready. Try: brew install jq\n'
