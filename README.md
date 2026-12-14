@@ -59,6 +59,10 @@ value.
 | `DESKTOP_BROWSER_URL` | `about:blank` | virtual | the page Chromium opens |
 | `DESKTOP_BROWSER_FLAGS` | *(empty)* | virtual | extra Chromium flags, split on spaces; never add `--no-sandbox` here (see [Browser sandbox](#browser-sandbox)) |
 | `DESKTOP_BROWSER_SANDBOX` | `auto` | virtual | `auto`, `on` or `off`: whether Chromium may run with, must run with, or runs without its renderer sandbox (see [Browser sandbox](#browser-sandbox)) |
+| `DESKTOP_BROWSER_CDP` | `0` | virtual | `1` adds `--remote-debugging-port=0` (loopback only, never `--remote-allow-origins`) so local tools such as `tnctl desktop browser` can attach via `DevToolsActivePort` |
+| `DESKTOP_DESK_AGENT` | `0` | virtual | `1` enables shared-desktop workstation mode: resets council `HOME`/`XDG_*`/`OPENCODE_*`/`ANSIBLE_HOME` back to the desktop user, seeds `/etc/skel` profile files if absent, starts XFCE in `$HOME`, links `~/work -> /work`, writes the live status file and supervises `tnctl desktop serve` outside the fatal child set |
+| `DESKTOP_DESK_SOCKET` | `/run/teknoir-council/desk.sock` | virtual | Unix socket passed to `tnctl desktop serve --socket` when `DESKTOP_DESK_AGENT=1` |
+| `DESKTOP_AGENT_FILE` | `/run/desktop/agent.json` | virtual | where the entrypoint and desk agent write live status (`acting`/`paused`) for `teknoir-notice.js`. **Test only**: the page always reads `/run/desktop/agent.json` through a fixed symlink |
 
 Rebuilding the desktop (virtual mode) needs a pod restart: the geometry, depth
 and display are set when `Xvnc` starts.
@@ -617,22 +621,36 @@ rather than the `:main` tag used in the examples.
 ## The council image
 
 `make image-council` builds a second image from the same Dockerfile,
-`ghcr.io/teknoir/teknoir-desktop:dev-council`: the TeknoirBot **council**, a
-headless daemon with no desktop. It runs `tnctl council serve`, the bot's
-council, which drives **OpenCode** as its Coder. It runs as a pod of its own on
-the bot's computer; the desktop of a bot is the plain `desktop` image above,
-unchanged. It is **amd64 only** (`make image` builds `desktop` for amd64 and
-arm64 unchanged), because the OpenCode, `kubectl` and `buildctl` binaries it
-carries are.
+`ghcr.io/teknoir/teknoir-desktop:dev-council`, extending the `desktop` stage
+(`FROM desktop AS council`) with the TeknoirBot **council** tools. Its default
+entrypoint is `tnctl council serve` (which drives **OpenCode** as its Coder) for
+the legacy two-pod layout, and in shared-desktop workstation mode the same image
+runs both containers of one pod: the desktop container runs `desktop-entrypoint`
+as uid 1000 (`DESKTOP_DESK_AGENT=1`) and the council container runs `tnctl
+council serve` as uid 1001. Plain `desktop` (`make image`) stays multi-arch
+(amd64 and arm64) and unchanged; `council` is **amd64 only**, because the
+OpenCode, `kubectl` and `buildctl` binaries it carries are.
 
 It contains no Claude Code. The council stage adds checksum-pinned: OpenCode
 2.2.7 (the `linux-x64-baseline` build, which the bots' VMs need for their lack
 of AVX2), `kubectl` 1.34.13 and `buildctl` 0.25.1 (the bot's own `buildkitd`
 version). `tnctl` is built from the `teknoir/cli` commit `TNCTL_REF`, with
-Go 1.27.4. The Debian packages (`tini`, `git`, `curl`, `jq`, `ripgrep`,
-`ca-certificates`, `python3`, `python3-venv`, `python3-pip`,
-`python3-paho-mqtt`, `mosquitto-clients`, `openssh-client`, `less`, `procps`)
-are not pinned; the Python packages of Ansible are (below).
+Go 1.27.4. In addition to the desktop stage's Xvnc/XFCE/Chromium stack, it adds
+`git`, `curl`, `jq`, `ripgrep`, `ca-certificates`, `python3`, `python3-venv`,
+`python3-pip`, `python3-paho-mqtt`, `mosquitto-clients`, `openssh-client`,
+`less`, `procps`, `wmctrl`, `xclip`, `x11-utils`, `file`, `xz-utils`, `bzip2`,
+`unzip`, and `patch` (plus the pinned Ansible venv below).
+
+- **Shared-desktop workstation support** adds uid 1001 (`council`, group 1000),
+  `/home/linuxbrew` and `/run/teknoir-council`, `/etc/profile.d/teknoir.sh`
+  (unified user/Homebrew/language-tool `PATH`), `/etc/teknoir/kubeconfig`
+  (in-cluster kubeconfig targeting the `apps` namespace),
+  `/usr/local/bin/teknoir-brew-setup` (rootless Homebrew bootstrap),
+  `/etc/chromium/policies/managed/teknoir-shared.json` (`RestoreOnStartup: 1`),
+  login-shell `xfce4-terminal`, `/etc/ssh/ssh_config.d/50-teknoir-home.conf`
+  (so legacy uid 1000 `HOME=/work/home` keeps using `${HOME}/.ssh`), and
+  relay-backed `opencode-<level>-shared.json` configs pointing at
+  `{env:TEKNOIRBOT_RELAY}/v1/model/v1` with `{env:TEKNOIRBOT_TASK_TOKEN}`.
 
 - **OpenCode's configuration** is `/etc/teknoirbot/opencode.json`, root-owned
   and mode 0644, so the container user can read it but not change the provider

@@ -5444,9 +5444,53 @@ const json = (value) => () => Promise.resolve(value);
     assert(!doc.getElementById("teknoir_agent_status"), "agent banner stayed visible when idle");
     assert(doc.head.children.length === 0, "room style stayed when both banners hidden");
 
-    // A 404 stops polling permanently until reconnect.
-    agentResponse = { ok: false, status: 404, json: json({}) };
+    // Unchanged status polls must not rewrite textContent or room style.
+    agentResponse = { ok: true, status: 200, json: json({ acting: true, label: "reading screen", paused: false }) };
     for (const fn of timers.values()) fn();
+    await tick();
+    const labelEl = doc.getElementById("teknoir_agent_status_text");
+    const roomEl = doc.head.children[0];
+    let labelWrites = 0;
+    let roomWrites = 0;
+    let labelVal = labelEl.textContent;
+    let roomVal = roomEl.textContent;
+    Object.defineProperty(labelEl, "textContent", {
+      get() { return labelVal; },
+      set(v) { labelWrites += 1; labelVal = v; },
+      configurable: true,
+    });
+    Object.defineProperty(roomEl, "textContent", {
+      get() { return roomVal; },
+      set(v) { roomWrites += 1; roomVal = v; },
+      configurable: true,
+    });
+    for (const fn of timers.values()) fn();
+    await tick();
+    assert(labelWrites === 0 && roomWrites === 0,
+      "unchanged poll rewrote DOM: label=" + labelWrites + " room=" + roomWrites);
+
+    // An in-flight poll that resolves AFTER disconnect must not re-show the banner.
+    let resolveLate = null;
+    const origFetch = context.fetch;
+    context.fetch = (url) => {
+      if (url === "teknoir-agent.json") {
+        return new Promise((res) => { resolveLate = res; });
+      }
+      return origFetch(url);
+    };
+    for (const fn of timers.values()) fn();
+    classes.delete("noVNC_connected");
+    observer.fn([]);
+    assert(!doc.getElementById("teknoir_agent_status"), "disconnect did not clear agent banner");
+    resolveLate({ ok: true, status: 200, json: json({ acting: true, label: "late", paused: false }) });
+    await tick();
+    assert(!doc.getElementById("teknoir_agent_status"), "late in-flight poll re-showed banner after disconnect");
+
+    // Reconnect and verify a 404 stops polling permanently until next reconnect.
+    context.fetch = origFetch;
+    agentResponse = { ok: false, status: 404, json: json({}) };
+    classes.add("noVNC_connected");
+    observer.fn([]);
     await tick();
     assert(timers.size === 0, "404 did not stop agent polling");
     assert(doc.htmlWrites.length === 0, "agent banner wrote HTML");
@@ -6400,7 +6444,11 @@ if data != {"RestoreOnStartup": 1}:
 
   [ -f rootfs-council/etc/profile.d/teknoir.sh ] || problems+="etc/profile.d/teknoir.sh missing; "
   [ -f rootfs-council/etc/teknoir/kubeconfig ] || problems+="etc/teknoir/kubeconfig missing; "
+  [ -f rootfs-council/etc/ssh/ssh_config.d/50-teknoir-home.conf ] || problems+="50-teknoir-home.conf missing; "
   [ -x rootfs-council/usr/local/bin/teknoir-brew-setup ] || problems+="teknoir-brew-setup missing or not executable; "
+  # shellcheck disable=SC2016 # literal ${HOME} in ssh_config
+  grep -qF 'UserKnownHostsFile ${HOME}/.ssh/known_hosts' rootfs-council/etc/ssh/ssh_config.d/50-teknoir-home.conf ||
+    problems+="50-teknoir-home.conf missing UserKnownHostsFile; "
   grep -qF 'tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token' rootfs-council/etc/teknoir/kubeconfig ||
     problems+="kubeconfig missing projected SA tokenFile; "
   grep -qF 'namespace: apps' rootfs-council/etc/teknoir/kubeconfig ||
@@ -6426,6 +6474,185 @@ if data != {"RestoreOnStartup": 1}:
     pass council-shared-desktop
   else
     fail council-shared-desktop "$problems"
+  fi
+}
+
+# Runtime test of shared-desktop entrypoint supervision using stand-in programs:
+# env reset, /etc/skel seeding, cd "$HOME", initial agent.json mode 0644,
+# crashing desk agent restart with exponential backoff and idle reset, and clean
+# shutdown when the session exits.
+test_desk_agent_runtime() {
+  local work="$TMP/desk-agent-rt" stub="$TMP/desk-agent-rt/bin"
+  local home="$work/home" run="$work/run" rc problems=""
+  mkdir -p "$stub" "$home" "$run"
+
+  # Stand-in Xvnc: creates the unix socket and waits for TERM.
+  cat >"$stub/Xvnc" <<'SH'
+#!/bin/sh
+sock=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-rfbunixpath" ]; then
+    sock="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+python3 -I -c '
+import os, signal, socket, sys, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[1])
+s.listen(1)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+while True:
+    time.sleep(10)
+' "$sock"
+SH
+
+  # Stand-in xauth: no-op.
+  cat >"$stub/xauth" <<'SH'
+#!/bin/sh
+exit 0
+SH
+
+  # Stand-in dbus-launch: records env + cwd, waits for 3 tnctl starts, then exits 5.
+  cat >"$stub/dbus-launch" <<SH
+#!/bin/sh
+pwd >"$work/session.cwd"
+env | sort >"$work/session.env"
+i=0
+while [ "\$i" -lt 100 ]; do
+  if [ -f "$work/tnctl.count" ] && [ "\$(wc -l <"$work/tnctl.count")" -ge 3 ]; then
+    exit 5
+  fi
+  /bin/sleep 0.05
+  i=\$((i + 1))
+done
+exit 9
+SH
+
+  # Stand-in websockify: sleeps until TERM.
+  cat >"$stub/websockify" <<'SH'
+#!/bin/sh
+trap 'exit 0' TERM INT
+while true; do /bin/sleep 10; done
+SH
+
+  # Stand-in tnctl: simulates a crash while acting so the supervisor must reset
+  # agent.json to idle and back off exponentially.
+  cat >"$stub/tnctl" <<SH
+#!/bin/sh
+printf 'run\n' >>"$work/tnctl.count"
+status=""
+while [ \$# -gt 0 ]; do
+  if [ "\$1" = "--status-file" ]; then
+    status="\$2"
+    shift 2
+  else
+    shift
+  fi
+done
+if [ -n "\$status" ]; then
+  printf '{"acting":true,"label":"stuck","paused":false}\n' >"\$status"
+fi
+exit 1
+SH
+
+  # Stand-in sleep: records backoff seconds and finishes quickly.
+  cat >"$stub/sleep" <<SH
+#!/bin/sh
+case "\$1" in
+  0.*) exec /bin/sleep "\$1" ;;
+  *) printf '%s\n' "\$1" >>"$work/sleep.log"; exec /bin/sleep 0.05 ;;
+esac
+SH
+
+  # Stand-in rm: never touches host /tmp/.X* locks outside $work.
+  cat >"$stub/rm" <<SH
+#!/bin/sh
+for arg in "\$@"; do
+  case "\$arg" in
+    "$work"/*) /bin/rm -rf -- "\$arg" ;;
+  esac
+done
+SH
+
+  chmod 0755 "$stub/Xvnc" "$stub/xauth" "$stub/dbus-launch" "$stub/websockify" "$stub/tnctl" "$stub/sleep" "$stub/rm"
+
+  # Pre-populate a custom ~/.bashrc to confirm seeding does not clobber it.
+  printf '# custom bashrc\n' >"$home/.bashrc"
+
+  local ep_abs="$PWD/$ENTRYPOINT"
+  (
+    cd /tmp || exit 1
+    env -i PATH="$stub:$TEST_PATH" \
+      HOME="$home" \
+      XDG_CONFIG_HOME=/etc/teknoirbot/xdg \
+      XDG_DATA_HOME=/work/home/.local/share \
+      XDG_STATE_HOME=/work/home/.local/state \
+      XDG_CACHE_HOME=/work/home/.cache \
+      OPENCODE_CONFIG=/etc/teknoirbot/opencode.json \
+      OPENCODE_DISABLE_PROJECT_CONFIG=1 \
+      ANSIBLE_HOME=/work/home/.ansible \
+      DESKTOP_DISPLAY=:99 \
+      DESKTOP_SOCKET="$run/vnc.sock" \
+      DESKTOP_XAUTH_FILE="$run/Xauthority" \
+      DESKTOP_NOTICE_FILE="$run/notice.json" \
+      DESKTOP_AGENT_FILE="$run/agent.json" \
+      DESKTOP_DESK_SOCKET="$run/desk.sock" \
+      DESKTOP_DESK_AGENT=1 \
+      bash "$ep_abs" >"$work/out" 2>"$work/err"
+  )
+  rc=$?
+
+  [ "$rc" = 5 ] || problems+="exit $rc, want 5; "
+  [ "$(cat "$work/session.cwd" 2>/dev/null)" = "$home" ] ||
+    problems+="session cwd '$(cat "$work/session.cwd" 2>/dev/null)', want '$home'; "
+  if grep -qE '^(XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_STATE_HOME|XDG_CACHE_HOME|OPENCODE_CONFIG|OPENCODE_DISABLE_PROJECT_CONFIG|ANSIBLE_HOME)=' "$work/session.env"; then
+    problems+="council env leaked to session; "
+  fi
+  [ "$(stat -c %a "$run/agent.json" 2>/dev/null)" = 644 ] ||
+    problems+="agent.json mode $(stat -c %a "$run/agent.json" 2>/dev/null), want 644; "
+  [ "$(cat "$run/agent.json" 2>/dev/null)" = '{"acting":false,"label":"","paused":false}' ] ||
+    problems+="agent.json after crash not reset to idle: '$(cat "$run/agent.json" 2>/dev/null)'; "
+  local sleeps
+  sleeps="$(tr '\n' ',' <"$work/sleep.log" 2>/dev/null)"
+  case "$sleeps" in
+    2,4,*) ;;
+    *) problems+="expected backoff sequence 2,4,..., got '$sleeps'; " ;;
+  esac
+  if [ -r /etc/skel/.profile ] && [ ! -f "$home/.profile" ]; then
+    problems+="did not seed ~/.profile from /etc/skel; "
+  fi
+  [ "$(cat "$home/.bashrc")" = "# custom bashrc" ] ||
+    problems+="clobbered existing ~/.bashrc; "
+
+  # Also verify HOME=/work/home resets to /home/desktop in shared mode.
+  cat >"$stub/dbus-launch" <<SH
+#!/bin/sh
+printf '%s\n' "\$HOME" >"$work/reset.home"
+exit 0
+SH
+  chmod 0755 "$stub/dbus-launch"
+  env -i PATH="$stub:$TEST_PATH" \
+    HOME=/work/home \
+    DESKTOP_DISPLAY=:99 \
+    DESKTOP_SOCKET="$run/vnc2.sock" \
+    DESKTOP_XAUTH_FILE="$run/Xauthority2" \
+    DESKTOP_NOTICE_FILE="$run/notice2.json" \
+    DESKTOP_AGENT_FILE="$run/agent2.json" \
+    DESKTOP_DESK_SOCKET="$run/desk2.sock" \
+    DESKTOP_DESK_AGENT=1 \
+    bash "$ENTRYPOINT" >"$work/out2" 2>"$work/err2"
+  rc=$?
+  [ "$rc" = 0 ] || problems+="home-reset exit $rc, want 0; "
+  [ "$(cat "$work/reset.home" 2>/dev/null)" = "/home/desktop" ] ||
+    problems+="HOME=/work/home became '$(cat "$work/reset.home" 2>/dev/null)', want /home/desktop; "
+
+  if [ -z "$problems" ]; then
+    pass desk-agent-runtime
+  else
+    fail desk-agent-runtime "$problems (stderr: $(tail -5 "$work/err" | tr '\n' '|'))"
   fi
 }
 
@@ -6488,6 +6715,7 @@ test_council_dockerfile_layers
 test_council_dockerfile_from_args
 test_council_makefile
 test_council_shared_desktop
+test_desk_agent_runtime
 
 printf '\n%d passed, %d failed, %d skipped\n' "$passed" "$failed" "$skipped"
 if [ "$failed" -ne 0 ]; then

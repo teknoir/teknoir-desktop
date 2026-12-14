@@ -186,8 +186,8 @@ elif any(unicodedata.category(c) == "Cc" or c in "\u2028\u2029" for c in text):
   # so the directory protects nothing: the cookie (and vnc.sock) are private
   # only because they are created 0600 under umask 077 and only uid 1000 runs
   # in the pod. A second container with another uid must not share the `run`
-  # volume.
-  XAUTH=/run/desktop/Xauthority
+  # volume. DESKTOP_XAUTH_FILE is test-only, like DESKTOP_NOTICE_FILE.
+  XAUTH="${DESKTOP_XAUTH_FILE:-/run/desktop/Xauthority}"
 else
   SOCKET="${DESKTOP_SOCKET:-/run/teknoir-desktop/vnc.sock}"
   # The host desktop is the device's own session, not a shared bot desktop, so
@@ -330,6 +330,23 @@ write_agent_status() {
   fi
 }
 
+# Non-fatal idle reset used by the desk-agent supervisor after an unexpected
+# agent exit so the noVNC banner never stays stuck on "using this desktop".
+write_agent_status_idle() {
+  local tmp
+  tmp="$(mktemp "${AGENT_FILE}.XXXXXX" 2>/dev/null)" || {
+    log "warning: cannot reset ${AGENT_FILE} to idle"
+    return 0
+  }
+  chmod 0644 "$tmp" 2>/dev/null || true
+  if printf '%s\n' '{"acting":false,"label":"","paused":false}' >"$tmp" 2>/dev/null &&
+    mv -fT "$tmp" "$AGENT_FILE" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+  log "warning: cannot reset ${AGENT_FILE} to idle"
+}
+
 if [ "$DRY_RUN" = 1 ]; then
   if [ "$MODE" = virtual ]; then
     dry_run_line "${xvnc_cmd[@]}"
@@ -366,10 +383,12 @@ start_child() {
 # The desk agent runs under its own restart loop outside `pids`, so a crash
 # never brings down the user's desktop session. Its child PID is tracked so
 # stop_children stops both the supervisor and any running desk agent cleanly.
+# Backoff doubles on rapid crashes up to 60 s and resets after 30 s uptime.
 run_desk_agent_supervisor() {
-  local child="" rc
+  local child="" rc started elapsed backoff=2
   trap 'if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; exit 0' TERM INT
   while true; do
+    started=$SECONDS
     "${desk_agent_cmd[@]}" &
     child=$!
     set +e
@@ -377,11 +396,22 @@ run_desk_agent_supervisor() {
     rc=$?
     set -e
     child=""
-    log "desk agent exited with status ${rc}; restarting in 2s"
-    sleep 2 &
+    write_agent_status_idle
+    elapsed=$((SECONDS - started))
+    if ((elapsed >= 30)); then
+      backoff=2
+    fi
+    log "desk agent exited with status ${rc}; restarting in ${backoff}s"
+    sleep "$backoff" &
     child=$!
     wait "$child" 2>/dev/null || true
     child=""
+    if ((elapsed < 30)); then
+      backoff=$((backoff * 2))
+      if ((backoff > 60)); then
+        backoff=60
+      fi
+    fi
   done
 }
 
@@ -443,6 +473,27 @@ if [ "$MODE" = virtual ]; then
   # replaces a notice an earlier container start left in the /run/desktop
   # emptyDir.
   write_notice
+  if [ "$DESK_AGENT" = 1 ]; then
+    # Seed initial idle status before spawning any child process so a failure
+    # exits cleanly without leaving orphan children behind.
+    write_agent_status
+    # Login-shell terminals read ~/.profile (not ~/.bashrc directly). On a
+    # fresh home PVC neither file exists, so seed from /etc/skel when absent.
+    if [ -d "$HOME" ] && [ -w "$HOME" ]; then
+      if [ ! -e "${HOME}/.bash_profile" ] && [ ! -e "${HOME}/.bash_login" ] && [ ! -e "${HOME}/.profile" ]; then
+        if [ -r /etc/skel/.profile ]; then
+          cp /etc/skel/.profile "${HOME}/.profile" || log "warning: could not seed ${HOME}/.profile"
+        fi
+      fi
+      if [ ! -e "${HOME}/.bashrc" ] && [ -r /etc/skel/.bashrc ]; then
+        cp /etc/skel/.bashrc "${HOME}/.bashrc" || log "warning: could not seed ${HOME}/.bashrc"
+      fi
+    fi
+    # The council image's WORKDIR is /work; start XFCE and new terminals in $HOME.
+    if [ -d "$HOME" ]; then
+      cd "$HOME" || log "warning: could not chdir to ${HOME}"
+    fi
+  fi
 
   # The X server bind-mounts its own socket here. /tmp is usually a fresh
   # emptyDir in this pod (see deploy/examples), so the directory has to exist
@@ -494,11 +545,10 @@ if [ "$MODE" = virtual ]; then
   log "starting the XFCE session on display ${DISPLAY_NUM}"
   start_child "${session_cmd[@]}"
 
-  # Shared-desktop mode: expose /work at ~/work + Thunar bookmark, seed the
-  # live agent status file, and supervise `tnctl desktop serve` outside `pids`
-  # so a desk-agent crash never tears down the user's desktop session.
+  # Shared-desktop mode: expose /work at ~/work + Thunar bookmark and supervise
+  # `tnctl desktop serve` outside `pids` so a desk-agent crash never tears down
+  # the user's desktop session.
   if [ "$DESK_AGENT" = 1 ]; then
-    write_agent_status
     if [ -d /work ]; then
       if [ ! -e "${HOME}/work" ] && [ ! -L "${HOME}/work" ]; then
         ln -s /work "${HOME}/work" || log "warning: could not link ${HOME}/work -> /work"

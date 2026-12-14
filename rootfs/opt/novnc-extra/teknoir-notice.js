@@ -28,10 +28,17 @@
   var noticeBar = null;
   var agentBar = null;
   var agentLabel = null;
+  var lastAgentKey = "";
+  var lastLayoutKey = "";
 
   function updateLayout() {
     var hasNotice = !!(noticeBar && noticeBar.parentNode);
     var hasAgent = !!(agentBar && agentBar.parentNode);
+    var layoutKey = (hasNotice ? "1" : "0") + (hasAgent ? "1" : "0");
+    if (layoutKey === lastLayoutKey) {
+      return;
+    }
+    lastLayoutKey = layoutKey;
     var offset = (hasNotice ? BAR_HEIGHT : 0) + (hasAgent ? BAR_HEIGHT : 0);
 
     if (hasNotice) {
@@ -118,7 +125,12 @@
   }
 
   function setAgentBanner(text, edgeColor) {
+    var key = text ? edgeColor + "\n" + text : "";
+    if (key === lastAgentKey) {
+      return;
+    }
     if (!text) {
+      lastAgentKey = "";
       if (agentBar && agentBar.parentNode) {
         agentBar.parentNode.removeChild(agentBar);
       }
@@ -130,6 +142,7 @@
     if (!document.body) {
       return;
     }
+    lastAgentKey = key;
     if (!agentBar) {
       agentBar = document.createElement("div");
       agentBar.id = AGENT_ID;
@@ -214,8 +227,11 @@
   var agentTimer = null;
   var agentUnavailable = false;
   var agentInFlight = false;
+  var agentPollGen = 0;
 
   function stopAgentPoll() {
+    agentPollGen += 1;
+    agentInFlight = false;
     if (agentTimer !== null && typeof clearInterval === "function") {
       clearInterval(agentTimer);
     }
@@ -251,6 +267,7 @@
     if (agentUnavailable || agentInFlight) {
       return;
     }
+    var gen = agentPollGen;
     var request;
     try {
       agentInFlight = true;
@@ -264,6 +281,9 @@
     }
     request
       .then(function (response) {
+        if (gen !== agentPollGen) {
+          return null;
+        }
         if (!response) {
           return null;
         }
@@ -279,6 +299,9 @@
         return response.json();
       })
       .then(function (data) {
+        if (gen !== agentPollGen) {
+          return;
+        }
         if (data !== null) {
           applyAgentStatus(data);
         }
@@ -287,7 +310,9 @@
         // Ignore transient poll errors while connected.
       })
       .then(function () {
-        agentInFlight = false;
+        if (gen === agentPollGen) {
+          agentInFlight = false;
+        }
       });
   }
 

@@ -13,10 +13,14 @@
 # Two images come from this file, so a build names its target:
 #
 #   desktop  the remote desktop above; multi-arch (`make image`)
-#   council  the TeknoirBot council: a headless daemon with no desktop that
-#            runs `tnctl council serve`, which drives OpenCode as its Coder;
-#            amd64 only, because the OpenCode, kubectl and buildctl binaries
-#            it carries are (`make image-council`)
+#   council  extends `desktop` with the TeknoirBot council tools (tnctl,
+#            OpenCode, kubectl, buildctl, Ansible, desktop utilities, Homebrew
+#            bootstrap, uid 1001 user). Its default entrypoint is `tnctl
+#            council serve` (legacy two-pod council), and in shared-desktop
+#            mode the same image runs both containers of one pod (desktop
+#            entrypoint as uid 1000 + council daemon as uid 1001); amd64 only,
+#            because the OpenCode, kubectl and buildctl binaries it carries
+#            are (`make image-council`)
 #
 # `council` is the last stage, so it is also what a plain `docker build`
 # builds: it needs the TNCTL_REF below, and that is the Makefile's job.
@@ -489,6 +493,8 @@ RUN install -d -o root -g root -m 0755 /etc/teknoirbot/xdg/opencode \
       /etc/profile.d/teknoir.sh \
       /etc/teknoir/kubeconfig \
       /etc/chromium/policies/managed/teknoir-shared.json \
+      /etc/ssh/ssh_config.d/50-teknoir-home.conf \
+ && chown root:root /etc/ssh/ssh_config.d/50-teknoir-home.conf \
  && chmod 0755 /usr/local/bin/teknoir-brew-setup \
  && sed -i 's#</channel>#  <property name="command-login-shell" type="bool" value="true"/>\n</channel>#' \
       /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-terminal.xml \
