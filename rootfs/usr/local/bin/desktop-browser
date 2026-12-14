@@ -22,10 +22,37 @@ log() { printf '%s: %s\n' "$PROG" "$*" >&2; }
 die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 64; }
 
 AUTOSTART=0
+URL_ARG=""
+end_opts=0
 for arg in "$@"; do
+  if [ "$end_opts" = 0 ]; then
+    case "$arg" in
+      --)
+        end_opts=1
+        continue
+        ;;
+      --autostart)
+        AUTOSTART=1
+        continue
+        ;;
+      -*)
+        die "unknown argument '${arg}' (--autostart [http(s)://URL])"
+        ;;
+    esac
+  fi
   case "$arg" in
-    --autostart) AUTOSTART=1 ;;
-    *) die "unknown argument '${arg}' (--autostart)" ;;
+    "")
+      continue
+      ;;
+    [Hh][Tt][Tt][Pp]://* | [Hh][Tt][Tt][Pp][Ss]://*)
+      if [ -n "$URL_ARG" ]; then
+        die "too many URL arguments"
+      fi
+      URL_ARG="$arg"
+      ;;
+    *)
+      die "unknown argument '${arg}' (--autostart [http(s)://URL])"
+      ;;
   esac
 done
 
@@ -35,7 +62,7 @@ case "$BROWSER" in
   *) die "invalid DESKTOP_BROWSER '${BROWSER}' (true|false)" ;;
 esac
 
-URL="${DESKTOP_BROWSER_URL:-about:blank}"
+URL="${URL_ARG:-${DESKTOP_BROWSER_URL:-about:blank}}"
 FLAGS="${DESKTOP_BROWSER_FLAGS:-}"
 SANDBOX="${DESKTOP_BROWSER_SANDBOX:-auto}"
 CDP="${DESKTOP_BROWSER_CDP:-0}"

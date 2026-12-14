@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Icon=chromium
+Type=X-XFCE-Helper
+Name=Teknoir Chromium
+NoDisplay=true
+StartupNotify=false
+Terminal=false
+X-XFCE-Binaries=desktop-browser;
+X-XFCE-Category=WebBrowser
+X-XFCE-Commands=%B;
+X-XFCE-CommandsWithParameter=%B -- "%s";
