@@ -2,7 +2,8 @@
 Type=Application
 Name=Web browser
 Comment=Chromium on the Teknoir desktop (sandboxed; see README "Browser sandbox")
-Exec=/usr/local/bin/desktop-browser
+Exec=/usr/local/bin/desktop-browser -- %u
 Icon=chromium
 Categories=Network;WebBrowser;
+MimeType=x-scheme-handler/http;x-scheme-handler/https;
 Terminal=false

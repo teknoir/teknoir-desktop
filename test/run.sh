@@ -3343,6 +3343,49 @@ test_browser_wrapper() {
   else
     pass browser-wrapper-big-shm
   fi
+
+  # A positional http(s) URL (passed by xdg-open / XFCE WebBrowser helper) overrides DESKTOP_BROWSER_URL.
+  out="$(env -i PATH="$TEST_PATH" HOME="$home" DESKTOP_DRY_RUN=1 \
+    DESKTOP_BROWSER_URL=about:blank bash "$BROWSER" -- https://teknoir.github.io/docs 2>&1)"
+  rc=$?
+  if [ "$rc" = 0 ] && [[ "$out" == *" https://teknoir.github.io/docs" ]]; then
+    pass browser-wrapper-url-arg
+  else
+    fail browser-wrapper-url-arg "exit $rc, output '$out'"
+  fi
+
+  # Menu launch (`desktop-browser --` with no URL) still opens the default URL.
+  out="$(env -i PATH="$TEST_PATH" HOME="$home" DESKTOP_DRY_RUN=1 \
+    DESKTOP_BROWSER_URL=about:blank bash "$BROWSER" -- 2>&1)"
+  rc=$?
+  if [ "$rc" = 0 ] && [[ "$out" == *" about:blank" ]]; then
+    pass browser-wrapper-menu-dashdash
+  else
+    fail browser-wrapper-menu-dashdash "exit $rc, output '$out'"
+  fi
+
+  # Non-http(s) URLs, unknown flags and extra URLs are refused with exit 64.
+  local bad_rc=0 bad_ok=1
+  for bad_case in "file:///etc/passwd" "javascript:alert(1)" "--bogus"; do
+    out="$(env -i PATH="$TEST_PATH" HOME="$home" DESKTOP_DRY_RUN=1 \
+      bash "$BROWSER" "$bad_case" 2>&1)"
+    bad_rc=$?
+    if [ "$bad_rc" != 64 ]; then
+      bad_ok=0
+      fail browser-wrapper-bad-arg "arg '$bad_case': exit $bad_rc, output '$out'"
+      break
+    fi
+  done
+  if [ "$bad_ok" = 1 ]; then
+    out="$(env -i PATH="$TEST_PATH" HOME="$home" DESKTOP_DRY_RUN=1 \
+      bash "$BROWSER" https://a.example https://b.example 2>&1)"
+    bad_rc=$?
+    if [ "$bad_rc" = 64 ]; then
+      pass browser-wrapper-bad-arg
+    else
+      fail browser-wrapper-bad-arg "two URLs: exit $bad_rc, output '$out'"
+    fi
+  fi
 }
 
 # The path that really starts Chromium: stub chromium/unshare/df/pgrep record
@@ -3660,6 +3703,26 @@ test_desktop_entries() {
     problems+="the menu entry is not in WebBrowser; "
   grep -q '^Icon=chromium$' "$menu" 2>/dev/null ||
     problems+="the menu entry has no chromium icon; "
+  grep -q '^Exec=/usr/local/bin/desktop-browser -- %u$' "$menu" 2>/dev/null ||
+    problems+="the menu entry does not forward %u; "
+  grep -q '^MimeType=x-scheme-handler/http;x-scheme-handler/https;$' "$menu" 2>/dev/null ||
+    problems+="the menu entry lacks http/https MimeType; "
+
+  local helpers_rc="rootfs/etc/xdg/xfce4/helpers.rc"
+  local helper="rootfs/usr/share/xfce4/helpers/teknoir-browser.desktop"
+  local mimeapps="rootfs/etc/xdg/mimeapps.list"
+  grep -q '^WebBrowser=teknoir-browser$' "$helpers_rc" 2>/dev/null ||
+    problems+="$helpers_rc does not set WebBrowser=teknoir-browser; "
+  grep -q '^Type=X-XFCE-Helper$' "$helper" 2>/dev/null ||
+    problems+="$helper lacks Type=X-XFCE-Helper; "
+  grep -q '^X-XFCE-Category=WebBrowser$' "$helper" 2>/dev/null ||
+    problems+="$helper lacks X-XFCE-Category=WebBrowser; "
+  grep -q '^X-XFCE-Binaries=desktop-browser;$' "$helper" 2>/dev/null ||
+    problems+="$helper lacks X-XFCE-Binaries=desktop-browser;; "
+  grep -q '^X-XFCE-CommandsWithParameter=%B -- "%s";$' "$helper" 2>/dev/null ||
+    problems+="$helper lacks X-XFCE-CommandsWithParameter; "
+  grep -q '^x-scheme-handler/https=teknoir-browser\.desktop$' "$mimeapps" 2>/dev/null ||
+    problems+="$mimeapps does not map https to teknoir-browser.desktop; "
 
   if [ -z "$problems" ]; then
     pass desktop-entries
