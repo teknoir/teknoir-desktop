@@ -13,10 +13,14 @@
 # Two images come from this file, so a build names its target:
 #
 #   desktop  the remote desktop above; multi-arch (`make image`)
-#   council  the TeknoirBot council: a headless daemon with no desktop that
-#            runs `tnctl council serve`, which drives OpenCode as its Coder;
-#            amd64 only, because the OpenCode, kubectl and buildctl binaries
-#            it carries are (`make image-council`)
+#   council  extends `desktop` with the TeknoirBot council tools (tnctl,
+#            OpenCode, kubectl, buildctl, Ansible, desktop utilities, Homebrew
+#            bootstrap, uid 1001 user). Its default entrypoint is `tnctl
+#            council serve` (legacy two-pod council), and in shared-desktop
+#            mode the same image runs both containers of one pod (desktop
+#            entrypoint as uid 1000 + council daemon as uid 1001); amd64 only,
+#            because the OpenCode, kubectl and buildctl binaries it carries
+#            are (`make image-council`)
 #
 # `council` is the last stage, so it is also what a plain `docker build`
 # builds: it needs the TNCTL_REF below, and that is the Makefile's job.
@@ -220,10 +224,11 @@ RUN chmod 0755 /usr/local/bin/desktop-* \
  && cp /usr/local/share/fonts/teknoir/HankenGrotesk-VF.ttf /usr/local/share/fonts/teknoir/HankenGrotesk-OFL.txt /opt/novnc/app/styles/ \
  && cp /usr/share/teknoir/teknoir-mark.svg /opt/novnc/app/images/teknoir-mark.svg \
  && ln -s /run/desktop/notice.json /opt/novnc/teknoir-notice.json \
- && sed -i 's#</head>#<script src="teknoir-notice.js?v=3" defer></script></head>#' /opt/novnc/vnc.html \
- && grep -qF '<script src="teknoir-notice.js?v=3" defer></script>' /opt/novnc/vnc.html \
- && sed -i 's#<link rel="stylesheet" href="app/styles/input.css">#&<link rel="stylesheet" href="app/styles/teknoir.css?v=3">#' /opt/novnc/vnc.html \
- && grep -qF '<link rel="stylesheet" href="app/styles/teknoir.css?v=3">' /opt/novnc/vnc.html \
+ && ln -s /run/desktop/agent.json /opt/novnc/teknoir-agent.json \
+ && sed -i 's#</head>#<script src="teknoir-notice.js?v=4" defer></script></head>#' /opt/novnc/vnc.html \
+ && grep -qF '<script src="teknoir-notice.js?v=4" defer></script>' /opt/novnc/vnc.html \
+ && sed -i 's#<link rel="stylesheet" href="app/styles/input.css">#&<link rel="stylesheet" href="app/styles/teknoir.css?v=4">#' /opt/novnc/vnc.html \
+ && grep -qF '<link rel="stylesheet" href="app/styles/teknoir.css?v=4">' /opt/novnc/vnc.html \
  && sed -i 's#<link rel="icon" type="image/x-icon" href="app/images/icons/novnc.ico">#<link rel="icon" type="image/svg+xml" href="app/images/teknoir-mark.svg">#' /opt/novnc/vnc.html \
  && grep -qF '<link rel="icon" type="image/svg+xml" href="app/images/teknoir-mark.svg">' /opt/novnc/vnc.html \
  && sed -i 's|<meta name="theme-color" content="#313131">|<meta name="theme-color" content="#000000">|' /opt/novnc/vnc.html \
@@ -316,23 +321,29 @@ RUN echo "${BUILDKIT_SHA256}  /tmp/buildkit.tgz" | sha256sum -c - \
  && mkdir -p /out \
  && tar -xzf /tmp/buildkit.tgz -C /out bin/buildctl
 
-# The council image: the TeknoirBot council, headless. It is built on the slim
-# Debian base, not on the desktop: a bot's council is a pod of its own, and the
-# bot's desktop stays the plain desktop image above. Its entrypoint runs
-# `tnctl council serve`, which drives OpenCode as the bot's Coder; OpenCode is
-# pinned by version and checksum, and configured by /etc/teknoirbot/
-# opencode.json, root-owned at the end of this stage.
-FROM ${DEBIAN_IMAGE} AS council
+# The council image: the TeknoirBot shared workstation and council image
+# (amd64 only). Built FROM desktop so the shared-desktop topology pulls one
+# image for both containers: the `desktop` container runs `desktop-entrypoint`
+# with the full workstation toolchain (tnctl, kubectl, buildctl, OpenCode,
+# ansible, X11 tools, Homebrew bootstrap), while the `council` container runs
+# `tnctl council serve` as uid 1001 (or uid 1000 in legacy two-pod mode,
+# keeping the default ENTRYPOINT and ENV backward compatible).
+FROM desktop AS council
+
+# The desktop stage ends at USER 1000:1000; switch back to numeric uid 0 to
+# install the council tools and root-owned configs.
+USER 0
 
 # The same shell as the desktop stage: the checksum pipelines below need
 # pipefail, and hadolint does not carry a parent stage's SHELL into this one.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# The Coder's tools: git and ripgrep for OpenCode and the work volume, curl and
-# jq for the bot API, openssh-client for git over ssh, less and procps for the
-# terminal tools, mosquitto-clients and python3-paho-mqtt for the teamspace
-# MQTT, python3-venv/-pip for the skills' Python, and tini to reap what the
-# Coder starts.
+# The Coder's tools and shared-desktop utilities: git and ripgrep for OpenCode
+# and the work volume, curl and jq for the bot API, openssh-client for git
+# over ssh, less and procps for terminal tools, mosquitto-clients and
+# python3-paho-mqtt for teamspace MQTT, python3-venv/-pip for the skills'
+# Python, wmctrl/xclip/x11-utils for desktop automation, file/xz-utils/bzip2/
+# unzip/patch for Homebrew bottles and tarballs, and tini to reap children.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       tini \
@@ -349,15 +360,24 @@ RUN apt-get update \
       openssh-client \
       less \
       procps \
+      wmctrl \
+      xclip \
+      x11-utils \
+      file \
+      xz-utils \
+      bzip2 \
+      unzip \
+      patch \
  && rm -rf /var/lib/apt/lists/*
 
-# The same uid and gid as the desktop container, so one owner reads the same to
-# both. No home is made here: the bot's home is /work/home, under the volume
-# the pod mounts at /work, and /work itself is made so that a volume, or
-# nothing, can be mounted over it.
-RUN groupadd -g 1000 teknoir \
- && useradd -u 1000 -g 1000 -d /work/home -M -s /bin/bash teknoir \
- && install -d -o 1000 -g 1000 -m 0755 /work
+# uid/gid 1000 (`desktop`) already exists from the desktop stage. Add uid 1001
+# (`council`, group 1000) for the shared-pod council keyholder container, and
+# prepare the shared mount points (/work, /home/linuxbrew, /run/teknoir-council)
+# owned by uid/gid 1000.
+RUN useradd -u 1001 -g 1000 -d /work/home -M -s /usr/sbin/nologin council \
+ && install -d -o 1000 -g 1000 -m 0775 /work \
+ && install -d -o 1000 -g 1000 -m 0755 /home/linuxbrew \
+ && install -d -o 1000 -g 1000 -m 0770 /run/teknoir-council
 
 # kubectl, to read this bot's own cluster, and to change it, as the Coder's
 # shell may.
@@ -459,13 +479,27 @@ RUN HOME=/tmp/kit-home tnctl agent install --agent opencode --managed /etc/tekno
 COPY rootfs-council/ /
 
 RUN install -d -o root -g root -m 0755 /etc/teknoirbot/xdg/opencode \
- && chown -R root:root /etc/teknoirbot \
- && chmod -R go-w /etc/teknoirbot \
+ && chown -R root:root /etc/teknoirbot /etc/teknoir \
+ && chmod -R go-w /etc/teknoirbot /etc/teknoir \
  && chmod 0644 /etc/teknoirbot/opencode.json \
       /etc/teknoirbot/opencode-none.json \
       /etc/teknoirbot/opencode-read.json \
       /etc/teknoirbot/opencode-creator.json \
-      /etc/teknoirbot/opencode-creator-device.json
+      /etc/teknoirbot/opencode-creator-device.json \
+      /etc/teknoirbot/opencode-none-shared.json \
+      /etc/teknoirbot/opencode-read-shared.json \
+      /etc/teknoirbot/opencode-creator-shared.json \
+      /etc/teknoirbot/opencode-creator-device-shared.json \
+      /etc/profile.d/teknoir.sh \
+      /etc/teknoir/kubeconfig \
+      /etc/chromium/policies/managed/teknoir-shared.json \
+      /etc/ssh/ssh_config.d/50-teknoir-home.conf \
+ && chown root:root /etc/ssh/ssh_config.d/50-teknoir-home.conf \
+ && chmod 0755 /usr/local/bin/teknoir-brew-setup \
+ && sed -i 's#</channel>#  <property name="command-login-shell" type="bool" value="true"/>\n</channel>#' \
+      /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-terminal.xml \
+ && grep -qF '<property name="command-login-shell" type="bool" value="true"/>' \
+      /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-terminal.xml
 
 # Smoke checks, so a broken tool or kit fails the build, not the first task.
 # Ansible runs with a throwaway ANSIBLE_HOME. The rendered kits carry no

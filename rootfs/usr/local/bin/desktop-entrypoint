@@ -106,6 +106,18 @@ if [ "$MODE" = virtual ]; then
     auto | on | off) ;;
     *) die "invalid DESKTOP_BROWSER_SANDBOX '${BROWSER_SANDBOX}' (auto|on|off)" ;;
   esac
+  BROWSER_CDP="${DESKTOP_BROWSER_CDP:-0}"
+  case "$BROWSER_CDP" in
+    0 | 1) ;;
+    *) die "invalid DESKTOP_BROWSER_CDP '${BROWSER_CDP}' (0|1)" ;;
+  esac
+  DESK_AGENT="${DESKTOP_DESK_AGENT:-0}"
+  case "$DESK_AGENT" in
+    0 | 1) ;;
+    *) die "invalid DESKTOP_DESK_AGENT '${DESK_AGENT}' (0|1)" ;;
+  esac
+  DESK_SOCKET="${DESKTOP_DESK_SOCKET:-/run/teknoir-council/desk.sock}"
+  AGENT_FILE="${DESKTOP_AGENT_FILE:-/run/desktop/agent.json}"
 
   # The notice is one line of UTF-8 text in a banner: text that is not UTF-8
   # is refused, and so is a control character (a tab, a newline, U+0085 NEL,
@@ -139,7 +151,34 @@ elif any(unicodedata.category(c) == "Cc" or c in "\u2028\u2029" for c in text):
   export DESKTOP_BROWSER="$BROWSER" \
     DESKTOP_BROWSER_URL="$BROWSER_URL" \
     DESKTOP_BROWSER_FLAGS="$BROWSER_FLAGS" \
-    DESKTOP_BROWSER_SANDBOX="$BROWSER_SANDBOX"
+    DESKTOP_BROWSER_SANDBOX="$BROWSER_SANDBOX" \
+    DESKTOP_BROWSER_CDP="$BROWSER_CDP"
+
+  # In shared-desktop mode the desktop container runs the council image, whose
+  # default ENV is tailored for the legacy two-pod council container. Reset
+  # those paths back to the person's HOME before starting XFCE and apps; the
+  # desk agent sets OpenCode's managed env only on OpenCode child processes.
+  if [ "$DESK_AGENT" = 1 ]; then
+    if [ -z "${HOME:-}" ] || [ "$HOME" = "/work/home" ]; then
+      export HOME=/home/desktop
+    fi
+    if [ "${XDG_CONFIG_HOME:-}" = "/etc/teknoirbot/xdg" ]; then
+      unset XDG_CONFIG_HOME
+    fi
+    if [ "${XDG_DATA_HOME:-}" = "/work/home/.local/share" ]; then
+      unset XDG_DATA_HOME
+    fi
+    if [ "${XDG_STATE_HOME:-}" = "/work/home/.local/state" ]; then
+      unset XDG_STATE_HOME
+    fi
+    if [ "${XDG_CACHE_HOME:-}" = "/work/home/.cache" ]; then
+      unset XDG_CACHE_HOME
+    fi
+    unset OPENCODE_CONFIG OPENCODE_DISABLE_PROJECT_CONFIG
+    if [ "${ANSIBLE_HOME:-}" = "/work/home/.ansible" ]; then
+      unset ANSIBLE_HOME
+    fi
+  fi
 
   # The cookie file lives in /run/desktop, never under $HOME (the home
   # directory is a persistent volume). In the pod /run/desktop is an emptyDir,
@@ -147,8 +186,8 @@ elif any(unicodedata.category(c) == "Cc" or c in "\u2028\u2029" for c in text):
   # so the directory protects nothing: the cookie (and vnc.sock) are private
   # only because they are created 0600 under umask 077 and only uid 1000 runs
   # in the pod. A second container with another uid must not share the `run`
-  # volume.
-  XAUTH=/run/desktop/Xauthority
+  # volume. DESKTOP_XAUTH_FILE is test-only, like DESKTOP_NOTICE_FILE.
+  XAUTH="${DESKTOP_XAUTH_FILE:-/run/desktop/Xauthority}"
 else
   SOCKET="${DESKTOP_SOCKET:-/run/teknoir-desktop/vnc.sock}"
   # The host desktop is the device's own session, not a shared bot desktop, so
@@ -203,6 +242,14 @@ if [ "$MODE" = virtual ]; then
   session_cmd=(
     env "DISPLAY=${DISPLAY_NUM}" "XAUTHORITY=${XAUTH}"
     dbus-launch --exit-with-session startxfce4
+  )
+
+  desk_agent_cmd=(
+    tnctl desktop serve
+    --socket "$DESK_SOCKET"
+    --display "$DISPLAY_NUM"
+    --xauth "$XAUTH"
+    --status-file "$AGENT_FILE"
   )
 fi
 
@@ -261,12 +308,54 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
   fi
 }
 
+# Initial idle agent status for shared-desktop mode so teknoir-notice.js never
+# sees a 404 before the desk agent publishes its first update (and stale status
+# from an earlier start in /run/desktop is cleared).
+write_agent_status() {
+  local tmp
+  tmp="$(mktemp "${AGENT_FILE}.XXXXXX")" || {
+    log "cannot create a temporary file next to ${AGENT_FILE}"
+    exit 1
+  }
+  chmod 0644 "$tmp"
+  if ! printf '%s\n' '{"acting":false,"label":"","paused":false}' >"$tmp"; then
+    rm -f "$tmp"
+    log "cannot write ${AGENT_FILE}"
+    exit 1
+  fi
+  if ! mv -fT "$tmp" "$AGENT_FILE"; then
+    rm -f "$tmp"
+    log "cannot move agent status into ${AGENT_FILE}"
+    exit 1
+  fi
+}
+
+# Non-fatal idle reset used by the desk-agent supervisor after an unexpected
+# agent exit so the noVNC banner never stays stuck on "using this desktop".
+write_agent_status_idle() {
+  local tmp
+  tmp="$(mktemp "${AGENT_FILE}.XXXXXX" 2>/dev/null)" || {
+    log "warning: cannot reset ${AGENT_FILE} to idle"
+    return 0
+  }
+  chmod 0644 "$tmp" 2>/dev/null || true
+  if printf '%s\n' '{"acting":false,"label":"","paused":false}' >"$tmp" 2>/dev/null &&
+    mv -fT "$tmp" "$AGENT_FILE" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+  log "warning: cannot reset ${AGENT_FILE} to idle"
+}
+
 if [ "$DRY_RUN" = 1 ]; then
   if [ "$MODE" = virtual ]; then
     dry_run_line "${xvnc_cmd[@]}"
     dry_run_line "${session_cmd[@]}"
     if [ "$BROWSER" = true ]; then
       DESKTOP_DRY_RUN=1 "${SELF_DIR}/desktop-browser" --autostart
+    fi
+    if [ "$DESK_AGENT" = 1 ]; then
+      dry_run_line "${desk_agent_cmd[@]}"
     fi
   fi
   dry_run_line "${websockify_cmd[@]}"
@@ -284,10 +373,46 @@ fi
 # --- child supervision ------------------------------------------------------
 
 pids=()
+desk_sup_pid=""
 
 start_child() {
   "$@" &
   pids+=("$!")
+}
+
+# The desk agent runs under its own restart loop outside `pids`, so a crash
+# never brings down the user's desktop session. Its child PID is tracked so
+# stop_children stops both the supervisor and any running desk agent cleanly.
+# Backoff doubles on rapid crashes up to 60 s and resets after 30 s uptime.
+run_desk_agent_supervisor() {
+  local child="" rc started elapsed backoff=2
+  trap 'if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; exit 0' TERM INT
+  while true; do
+    started=$SECONDS
+    "${desk_agent_cmd[@]}" &
+    child=$!
+    set +e
+    wait "$child"
+    rc=$?
+    set -e
+    child=""
+    write_agent_status_idle
+    elapsed=$((SECONDS - started))
+    if ((elapsed >= 30)); then
+      backoff=2
+    fi
+    log "desk agent exited with status ${rc}; restarting in ${backoff}s"
+    sleep "$backoff" &
+    child=$!
+    wait "$child" 2>/dev/null || true
+    child=""
+    if ((elapsed < 30)); then
+      backoff=$((backoff * 2))
+      if ((backoff > 60)); then
+        backoff=60
+      fi
+    fi
+  done
 }
 
 # A child that has exited but not been reaped still answers kill -0, so ask
@@ -302,14 +427,17 @@ is_running() {
 
 # TERM everything, wait up to five seconds, then KILL what is left and reap.
 stop_children() {
-  local pid remaining deadline
-  for pid in "${pids[@]}"; do
+  local pid remaining deadline all_pids=("${pids[@]}")
+  if [ -n "$desk_sup_pid" ]; then
+    all_pids+=("$desk_sup_pid")
+  fi
+  for pid in "${all_pids[@]}"; do
     kill -TERM "$pid" 2>/dev/null || true
   done
   deadline=$((SECONDS + 5))
   while ((SECONDS < deadline)); do
     remaining=0
-    for pid in "${pids[@]}"; do
+    for pid in "${all_pids[@]}"; do
       if is_running "$pid"; then
         remaining=1
       fi
@@ -319,7 +447,7 @@ stop_children() {
     fi
     sleep 0.2
   done
-  for pid in "${pids[@]}"; do
+  for pid in "${all_pids[@]}"; do
     if is_running "$pid"; then
       kill -KILL "$pid" 2>/dev/null || true
     fi
@@ -345,6 +473,27 @@ if [ "$MODE" = virtual ]; then
   # replaces a notice an earlier container start left in the /run/desktop
   # emptyDir.
   write_notice
+  if [ "$DESK_AGENT" = 1 ]; then
+    # Seed initial idle status before spawning any child process so a failure
+    # exits cleanly without leaving orphan children behind.
+    write_agent_status
+    # Login-shell terminals read ~/.profile (not ~/.bashrc directly). On a
+    # fresh home PVC neither file exists, so seed from /etc/skel when absent.
+    if [ -d "$HOME" ] && [ -w "$HOME" ]; then
+      if [ ! -e "${HOME}/.bash_profile" ] && [ ! -e "${HOME}/.bash_login" ] && [ ! -e "${HOME}/.profile" ]; then
+        if [ -r /etc/skel/.profile ]; then
+          cp /etc/skel/.profile "${HOME}/.profile" || log "warning: could not seed ${HOME}/.profile"
+        fi
+      fi
+      if [ ! -e "${HOME}/.bashrc" ] && [ -r /etc/skel/.bashrc ]; then
+        cp /etc/skel/.bashrc "${HOME}/.bashrc" || log "warning: could not seed ${HOME}/.bashrc"
+      fi
+    fi
+    # The council image's WORKDIR is /work; start XFCE and new terminals in $HOME.
+    if [ -d "$HOME" ]; then
+      cd "$HOME" || log "warning: could not chdir to ${HOME}"
+    fi
+  fi
 
   # The X server bind-mounts its own socket here. /tmp is usually a fresh
   # emptyDir in this pod (see deploy/examples), so the directory has to exist
@@ -396,6 +545,26 @@ if [ "$MODE" = virtual ]; then
   log "starting the XFCE session on display ${DISPLAY_NUM}"
   start_child "${session_cmd[@]}"
 
+  # Shared-desktop mode: expose /work at ~/work + Thunar bookmark and supervise
+  # `tnctl desktop serve` outside `pids` so a desk-agent crash never tears down
+  # the user's desktop session.
+  if [ "$DESK_AGENT" = 1 ]; then
+    if [ -d /work ]; then
+      if [ ! -e "${HOME}/work" ] && [ ! -L "${HOME}/work" ]; then
+        ln -s /work "${HOME}/work" || log "warning: could not link ${HOME}/work -> /work"
+      fi
+      bookmarks="${HOME}/.config/gtk-3.0/bookmarks"
+      if mkdir -p "${HOME}/.config/gtk-3.0" 2>/dev/null; then
+        if [ ! -f "$bookmarks" ] || ! grep -qxF 'file:///work work' "$bookmarks"; then
+          printf '%s\n' 'file:///work work' >>"$bookmarks" || log "warning: could not update Thunar bookmarks"
+        fi
+      fi
+    fi
+    log "starting desk agent supervisor on ${DESK_SOCKET}"
+    run_desk_agent_supervisor &
+    desk_sup_pid=$!
+  fi
+
   # Chromium comes from the XFCE autostart (rootfs/etc/xdg/autostart/
   # teknoir-browser.desktop -> desktop-browser), so it is not a child of this
   # script: closing the browser does not stop the desktop, and the user can
@@ -423,9 +592,10 @@ start_child "${websockify_cmd[@]}"
 
 # If Xvnc, the session or websockify exits, stop the rest and exit with its
 # status, so Kubernetes restarts the pod instead of leaving a half-dead
-# desktop.
+# desktop. Explicit PIDs exclude the desk-agent supervisor so its restarts
+# never exit the desktop.
 set +e
-wait -n
+wait -n "${pids[@]}"
 status=$?
 set -e
 

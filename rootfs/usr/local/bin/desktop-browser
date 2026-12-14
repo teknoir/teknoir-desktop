@@ -38,12 +38,18 @@ esac
 URL="${DESKTOP_BROWSER_URL:-about:blank}"
 FLAGS="${DESKTOP_BROWSER_FLAGS:-}"
 SANDBOX="${DESKTOP_BROWSER_SANDBOX:-auto}"
+CDP="${DESKTOP_BROWSER_CDP:-0}"
 DRY_RUN="${DESKTOP_DRY_RUN:-0}"
 PROFILE="${HOME:-/home/desktop}/.config/chromium-desktop"
 
 case "$SANDBOX" in
   auto | on | off) ;;
   *) die "invalid DESKTOP_BROWSER_SANDBOX '${SANDBOX}' (auto|on|off)" ;;
+esac
+
+case "$CDP" in
+  0 | 1) ;;
+  *) die "invalid DESKTOP_BROWSER_CDP '${CDP}' (0|1)" ;;
 esac
 
 # From the autostart, DESKTOP_BROWSER=false means "no browser"; started from
@@ -59,6 +65,13 @@ args=(
   --no-default-browser-check
   "--user-data-dir=${PROFILE}"
 )
+
+# Shared-desktop mode enables Chromium DevTools Protocol on an ephemeral
+# loopback port (written to <profile>/DevToolsActivePort, 0600 uid 1000).
+# --remote-allow-origins is never set, so web pages cannot connect to it.
+if [ "$CDP" = 1 ]; then
+  args+=(--remote-debugging-port=0)
+fi
 
 # Chromium uses memfd for shared memory and falls back to /dev/shm; the pod
 # gives it a 1Gi memory emptyDir. Only when that is missing or too small is the
