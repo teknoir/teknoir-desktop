@@ -471,7 +471,8 @@ RUN HOME=/tmp/kit-home tnctl agent install --agent opencode --managed /etc/tekno
       && test -d "/etc/teknoirbot/kit-$v/skills" \
       || exit 1; \
     done \
- && rm -rf /tmp/kit-home
+ && rm -rf /tmp/kit-home \
+ && ln -s /etc/teknoirbot/kit/skills/teknoir-k3s-apps/scripts/teknoirbot-build /usr/local/bin/teknoirbot-build
 
 # The council's own files: OpenCode's configuration, one file per level of the
 # bot's rights, identical except for skills.paths. Root-owned, so uid 1000 can
@@ -520,7 +521,8 @@ RUN got="$(ANSIBLE_HOME=/tmp/ansible-smoke ANSIBLE_LOCAL_TEMP=/tmp/ansible-smoke
  && ssh -V \
  && test -f /etc/teknoirbot/kit-creator-device/skills/teknoir-platform/SKILL.md \
  && ! grep -rq '<!-- for:' /etc/teknoirbot/kit-*/skills \
- && grep -rq '<!-- for:' /etc/teknoirbot/kit/skills
+ && grep -rq '<!-- for:' /etc/teknoirbot/kit/skills \
+ && teknoirbot-build --help >/dev/null
 
 # OpenCode reads this one file, not whatever a work directory might carry
 # (project configs are off), and its config home is the read-only one above;

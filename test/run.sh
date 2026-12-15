@@ -2470,6 +2470,8 @@ if data.get("path") != "websockify":
   # ... and the ansible commands, linked from the venv in a loop (the loop's
   # own semicolon stays on the line).
   want_lns+=$'\nln -s "/opt/ansible/bin/$t" "/usr/local/bin/$t";'
+  # ... and teknoirbot-build, linked from the root-owned managed kit onto PATH.
+  want_lns+=$'\nln -s /etc/teknoirbot/kit/skills/teknoir-k3s-apps/scripts/teknoirbot-build /usr/local/bin/teknoirbot-build'
   if [ "$lns" != "$want_lns" ]; then
     problems+="the Dockerfile's ln commands are not exactly the notice and Xvnc links: '$(printf '%s' "$lns" | tr '\n' ';')'; "
   fi
