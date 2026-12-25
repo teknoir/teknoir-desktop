@@ -5909,7 +5909,7 @@ test_council_no_claude() {
     grep -qiF claude "$f" || continue
     if [ "$f" != "$COUNCIL_CONFIG" ] && [[ "$f" != rootfs-council/etc/teknoirbot/opencode-*.json ]]; then
       bad+="$f; "
-    elif grep -oiE 'claude[a-z0-9.-]*' "$f" | grep -qvxE 'claude-(sonnet|haiku)-5-5'; then
+    elif grep -oiE 'claude[a-z0-9.-]*' "$f" | grep -qvxE 'claude-(opus-5-6|sonnet-5-6|sonnet-5-5|haiku-5-5)'; then
       bad+="$f outside the model ids; "
     fi
   done < <(find rootfs-council -type f -print)
@@ -6144,9 +6144,8 @@ denied = [
     {"action": "skill", "resource": "opencode", "effect": "deny"},
 ]
 models = ((cfg.get("providers") or {}).get("teknoir") or {}).get("models") or {}
-sonnet = models.get("claude-sonnet-5-5") or {}
-effort = (((sonnet.get("capabilities") or {}).get("reasoning") or {})
-          .get("effort"))
+thinking = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5"]
+haiku = "claude-haiku-5-5"
 
 problems = []
 if not permissions or permissions[0] != allow_all:
@@ -6161,8 +6160,23 @@ for rule in denied:
     else:
         problems.append("no deny rule for %s %s"
                         % (rule["action"], rule["resource"]))
-if effort != ["low", "medium", "high"]:
-    problems.append("the sonnet effort list is %r" % (effort,))
+if sorted(models) != sorted(thinking + [haiku]):
+    problems.append("the model ids are %r" % (sorted(models),))
+for name in thinking:
+    model = models.get(name) or {}
+    effort = (((model.get("capabilities") or {}).get("reasoning") or {})
+              .get("effort"))
+    if effort != ["low", "medium", "high"]:
+        problems.append("the %s effort list is %r" % (name, effort))
+for name in thinking + [haiku]:
+    flag = ((models.get(name) or {}).get("compatibility") or {}).get(
+        "supportsThinkingBlockBinding")
+    if flag is not (name != haiku):
+        problems.append("%s supportsThinkingBlockBinding is %r" % (name, flag))
+for key in ("model", "small_model"):
+    ref = cfg.get(key) or ""
+    if not ref.startswith("teknoir/") or ref[len("teknoir/"):] not in models:
+        problems.append("%s %r is not a declared model" % (key, ref))
 # The proxy caps effort at high: neither name may appear anywhere in the file.
 if re.search(r"\b(max|xhigh)\b", text):
     problems.append("the file names max or xhigh")
