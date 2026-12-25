@@ -6162,12 +6162,24 @@ for rule in denied:
                         % (rule["action"], rule["resource"]))
 if sorted(models) != sorted(thinking + [haiku]):
     problems.append("the model ids are %r" % (sorted(models),))
+if cfg.get("model") != "teknoir/claude-opus-5-6":
+    problems.append("model is %r" % (cfg.get("model"),))
+if cfg.get("small_model") != "teknoir/" + haiku:
+    problems.append("small_model is %r" % (cfg.get("small_model"),))
 for name in thinking:
     model = models.get(name) or {}
-    effort = (((model.get("capabilities") or {}).get("reasoning") or {})
-              .get("effort"))
+    reasoning = (model.get("capabilities") or {}).get("reasoning") or {}
+    effort = reasoning.get("effort")
     if effort != ["low", "medium", "high"]:
         problems.append("the %s effort list is %r" % (name, effort))
+    if (model.get("settings") or {}).get("effort") != "high":
+        problems.append("the %s default effort is not high" % name)
+    if reasoning.get("supported") is not True:
+        problems.append("%s reasoning is not supported" % name)
+haiku_reasoning = (((models.get(haiku) or {}).get("capabilities") or {})
+                   .get("reasoning") or {})
+if haiku_reasoning.get("supported") is not False:
+    problems.append("haiku reasoning is not off")
 for name in thinking + [haiku]:
     flag = ((models.get(name) or {}).get("compatibility") or {}).get(
         "supportsThinkingBlockBinding")
